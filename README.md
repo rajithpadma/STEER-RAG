@@ -134,17 +134,6 @@ $env:TORCH_HOME = "$ROOT\.cache\torch"
 .\venv\Scripts\python.exe non_gpu_execution\run_pipeline.py --local-files-only --n-probe-samples 40 --max-samples 10
 ```
 
----
-
-## Research Papers (`papers/`)
-
-Three standalone IEEE conference manuscripts generated from workspace logs and checkpoints are included in `papers/`:
-1. **Paper 1 (`papers/paper_1.tex`, `papers/paper_1.docx`)**: *STEER-RAG: Frozen-LLM Tri-State Routing, Token-Zero Abstention, and Passage-Scoped KV Steering for Edge Retrieval-Augmented Generation*
-2. **Paper 2 (`papers/paper_2.tex`, `papers/paper_2.docx`)**: *Diagnosing the Fluent Dissonance Paradox: Attention-Normalized Latent Probing and Overfit-Proof Gate Calibration in Frozen LLMs*
-3. **Paper 3 (`papers/paper_3.tex`, `papers/paper_3.docx`)**: *Dual-Belief Evidence Arbitration: Decoupling Parametric Confidence and Contextual Sufficiency via NLI Cross-Checking and Conformal Calibration*
-
----
-
-## Authors & Contact
+## Author & Contact
 - **P. Rajith** — `rajith.work365@gmail.com`
-- **Dr. Rajiv Iyer** — `rajivkjs@gmail.com`
+
