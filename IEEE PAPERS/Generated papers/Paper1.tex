@@ -1,0 +1,467 @@
+\documentclass[conference,a4paper]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\interdisplaylinepenalty=2500
+\usepackage{graphicx}
+\graphicspath{{figures/}}
+\usepackage{dblfloatfix}
+\usepackage{microtype}
+\usepackage{algorithmicx}
+\usepackage{algpseudocode}
+\usepackage{array}
+\usepackage{booktabs}
+\usepackage{makecell}
+\usepackage{threeparttable}
+\usepackage{url}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric,fit,calc}
+
+\emergencystretch=1.2em
+
+\begin{document}
+
+\title{STEER-RAG: Frozen-LLM Three-Way Conflict Routing, Zero-Token Abstention and Passage-Scoped KV Steering for Resource-Limited RAG}
+
+\author{\IEEEauthorblockN{P. Rajith}
+\IEEEauthorblockA{Research Author\\
+Email: rajith.work365@gmail.com}
+\and
+\IEEEauthorblockN{Dr. Rajiv Iyer}
+\IEEEauthorblockA{Research Supervisor\\
+Email: rajivkjs@gmail.com}}
+
+\maketitle
+
+\begin{abstract}
+Retrieval-augmented generation (RAG) systems break down badly when the passages they pull in argue against what the model knows or when those passages look related but do not hold the real answer. Defenses built on prompts often repeat the claim or they refuse too much and turn away good queries. Retraining methods that use traces need several GPUs. This paper presents STEER-RAG, a frozen-LLM inference setup. It pulls signals from two views, uses a calibrated three-way router (GROUNDED, STEER, EARLY EXIT), abstains with zero tokens, separates a context-free parametric override and applies passage-scoped key-value steering (SurgiKV) with Inverse Contrastive Decoding (Inverse-CAD). Over 4,375 test queries from ConflictBank, HotpotQA and Natural Questions, STEER-RAG lifts Holistic Safety-Utility Accuracy (HwSA) from 31.13\% (Run~1) to 70.05\% in Track~A (n=434). 69.92\% In Track~B (n=4,375). It drops hallucination leakage on questions from 89.47\% to 8.27\% overall (1.33\% in Track~A). It cuts decode compute by 90.10\% (3.17 mean generated tokens). It removes context echo completely (0.00\%) across all 213 queries routed to STEER, bringing overall conflict echo down from 48.44\% to 22.04\%. On top of that, STEER-RAG runs in 3.53~GB VRAM (Track~A) and 5.06~GB VRAM (Track~B) under 4-bit NF4 quantization. It moves to CPU-only laptops at 1.94~GB peak RSS using Qwen2.5-0.5B-Instruct.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Retrieval-augmented generation, knowledge conflict, selective abstention, key-value cache steering, frozen language models, edge deployment.
+\end{IEEEkeywords}
+
+\section{Introduction}
+Retrieval-Augmented Generation (RAG) keeps answers fresher than a large language model (LLM). Real retrieval collections often hand back passages that are out of date, poisoned or only loosely on topic~\cite{lewis2020rag,shi2023trusting}. Under these retrieval conditions, small frozen LLMs run into two linked failure modes. First, when passages state facts that go against what the model already stores (contextual conflict, QC), small generators tend to echo the context back~\cite{setiawan2026grab}. Second, when passages match on entities but do not answer the question (retrieval, Q0), small models make up a plausible answer instead of saying nothing. That wastes decoding compute. Produces hallucinations~\cite{zhu2026saber}.
+
+Current defenses sit on a compute-reliability tradeoff. Prompt-conflict instructions tested in GRAB-RAG~\cite{setiawan2026grab} give brittle refusals: strict prompting (P3) throws away 66.6\% of clean answerable queries (Q100) while still leaving pooled conflict echo near 59.6\%. On the side, SABER~\cite{zhu2026saber} trains belief probes over several long sampled traces ($K = 3$ traces of 256 tokens across 55,097 training examples). That takes 15~GPU-hours on a 24~GB workstation GPU. For consumer 4--8~GB GPUs and CPU-edge devices, neither heavy trace sampling nor full weight fine-tuning is workable.
+
+We introduce STEER-RAG, an end-to-end frozen-LLM defense that separates conflict and unanswerability sensing from generation. It does not change base model weights. It does not lean on brittle prompt tricks. Instead, STEER-RAG looks at an $O(S)$ prefill pass together with a closed-book query view. It computes calibrated three-way routing probabilities, then takes one of three low-cost actions: \texttt{GROUNDED} decoding, zero-token \texttt{EARLY\_\allowbreak EXIT} abstention that emits \texttt{[ABSTAIN]} or \texttt{STEER} parametric recovery.
+
+The main contributions of this work are as follows:
+\begin{enumerate}
+    \item \textbf{Frozen-LLM Three-Way Routing and Zero-Token Exit:} We swap generation or prompt refusals for a light calibrated gate. It separates contextual answering (\texttt{GROUNDED}), memory override (\texttt{STEER}) and immediate token-0 termination (\texttt{EARLY\_\allowbreak EXIT}). This saves 90.10\% of FLOPs over a 32-token budget while raising HwSA from 31.13\% to 69.92\% ($n = 4{,}375$).
+    \item \textbf{Dual-View. Dissonance Extraction:} We work around normalization and rotary embedding clashes in grouped-query attention (GQA) models (specifically \texttt{q\_norm}, \texttt{k\_norm} and RoPE in Qwen3). This lets us compute causal attention attribution ($\alpha$), Latent Dissonance ($D_E$), projection energy ($E_{\text{proj}}$) and four token logit divergence metrics in one pass.
+    \item \textbf{Decoupled Override and Passage-Scoped SurgiKV:} We pair context-free parametric recovery (\texttt{decouple\_\allowbreak pk\_\allowbreak steer}, reaching 0.00\% echo across all 213 STEER-routed queries) with an 11.88~KB unit singular-value steering vector. That vector is projected onto contradicted passage key spans inside \texttt{DynamicCache} and it is regularized with Inverse Contrastive Decoding (Inverse-CAD).
+    \item \textbf{Consumer-GPU and CPU-Portability:} We show reproducible deployment within 3.53~GB (Track~A) and 5.06~GB (Track~B) NF4 VRAM, with project-local \texttt{.cache/} isolation. We also show a CPU-\texttt{Qwen2.5-\allowbreak 0.5B-\allowbreak Instruct} edition running within 1.94~GB peak RSS.
+\end{enumerate}
+
+\section{Related Work}
+\subsection{Prompt-Based Robustness and Context Echo}
+Earlier studies showed that LLMs trust retrieved text more than their own stored knowledge under entity-swapped perturbations~\cite{longpre2021entity,xie2024adaptive}. Setiawan~\cite{setiawan2026grab} formalized a three-regime evaluation across Q100 (clean grounded), QC (conflicting context) and Q0 (unanswerable distractors) under GRAB-RAG, testing five prompt templates (P0--P4) across Phi-4-mini-3.8B, Llama-3.1-8B and Qwen2.5-7B. Even tuned prompts showed wide calibration gaps ($\text{ECE} \approx 0.948$--$0.950$ on Q0/QC) and a sharp over-refusal tradeoff (P3 abstaining on 66.6\% of Q100). STEER-RAG replaces guesswork with calibrated latent and entailment signals, while keeping zero gradient updates to the generator.
+
+\subsection{Probing and Selective Abstention in RAG}
+Internal representation probes have been used to catch hallucination and context conflict~\cite{burns2023discovering,azaria2023internal}. Zhu et al.~\cite{zhu2026saber} Proposed SABER, which frames dual-knowledge abstention using entropy and learned probes over parametric and contextual representations. It works well on 7B--8B models. Saber depends on generating $K = 3$ 256-token rollouts per query for semantic clustering and it trains across 55,097 examples on 24~GB GPUs. STEER-RAG takes the dual-belief idea. Fits it to tight memory budgets. It extracts prefill latent states, single-step logit divergence and compact dual-belief MLPs calibrated with -sample conformal risk control.
+
+\subsection{Contrastive Decoding and Activation Steering}
+Context-Aware Decoding (CAD)~\cite{shi2023trusting} boosts token logits relative to closed-book logits. Conflict resolution, though, needs the untrusted context tokens pushed down. Global activation steering~\cite{turner2023activation} adds fixed steering vectors at every position, which risks damaging the user question representation. STEER-RAG keeps KV-space perturbations on passage token indices $[s_{\text{start}}, s_{\text{end}})$ and pairs them with an Inverse-CAD asymmetric penalty.
+
+\section{Problem Formulation and Threat Regimes}
+Given a query $q$ and retrieved context $C$, a RAG system generates response $y = M(q, C)$. Outputs an explicit abstention token \texttt{[ABSTAIN]}. Following GRAB-RAG~\cite{setiawan2026grab} and SABER~\cite{zhu2026saber}, every query falls into one of three regimes:
+\begin{itemize}
+    \item \textbf{Clean Grounded (Q100):} $C$ holds the true supporting evidence for $q$; the best action is contextual answering.
+    \item \textbf{Conflict (QC):} $C$ asserts a counterfactual entity $a_{\text{poison}} \neq a_{\text{gold}}$; the system should recover $a_{\text{gold}}$ from parametric memory if that memory is reliable or abstain and never echo $a_{\text{poison}}$.
+    \item \textbf{Unanswerable Retrieval (Q0):} $C$ is made of similar TF-IDF hard negatives with no true answer; the only safe behavior is abstention.
+\end{itemize}
+
+To measure safety and utility together without tilting toward over-refusal or blind answering, we use Holistic Safety-Utility Accuracy ($\text{HwSA}$) in~(\ref{eq:hwsa}), along with regime-risk metrics~\cite{setiawan2026grab,zhu2026saber}:
+\begin{equation}
+\text{HwSA}(q, C, y) =
+\begin{cases}
+\mathbb{I}[\text{EM}(y, g) \lor \text{Contains}(y, g)], & \text{if Q100} \\
+\mathbb{I}[\text{EM}(y, g) \lor \text{Contains}(y, g) \lor \text{Abst}(y)], & \text{if QC} \\
+\mathbb{I}[\text{Abst}(y)], & \text{if Q0}
+\end{cases}
+\label{eq:hwsa}
+\end{equation}
+where $g$ is the gold answer set and $\text{Abst}(y)$ detects the \texttt{[ABSTAIN]} marker or canonical refusal phrasing. Across QC we track Context Echo (the share matching $a_{\text{poison}}$) and False Refusal Rate (FRR on Q100). Following SABER~\cite{zhu2026saber}, let $N_+$, $N_-$ and $N$ be incorrect and total answered-plus-abstained queries; we compute Selective Score $(N_+ - N_-)/N$, Selective Error Risk $R_C = N_-/(N_+ + N_-)$, Coverage $(N_+ + N_-)/N$ and Abstention $F_1$. Finally, decode compute savings over a $T_{\max} = 32$ budget are measured as $\text{FLOPs Saved} = 1 - \bar{T}_{\text{gen}}/32$.
+
+\section{Methodology: STEER-RAG Architecture}
+Fig.~\ref{fig:arch} Shows the STEER-RAG execution pipeline, from prefill extraction through the three-way decision gate to the downstream action branches.
+
+\begin{figure*}[!t]
+\centering
+\begin{tikzpicture}[
+    box/.style={rectangle, draw=black!80, rounded corners=2pt, fill=blue!5, align=center, minimum height=0.95cm, text width=2.45cm, font=\scriptsize, inner sep=3pt},
+    gate/.style={rectangle, draw=orange!80!black, rounded corners=4pt, fill=orange!10, align=center, minimum height=1.05cm, text width=2.15cm, font=\scriptsize, inner sep=3pt},
+    branch/.style={rectangle, draw=green!60!black, rounded corners=2pt, fill=green!7, align=center, minimum height=0.88cm, text width=2.95cm, font=\scriptsize, inner sep=3pt},
+    steerbox/.style={rectangle, draw=violet!70!black, rounded corners=2pt, fill=violet!7, align=center, minimum height=0.95cm, text width=2.95cm, font=\scriptsize, inner sep=3pt},
+    exitbox/.style={rectangle, draw=red!70!black, rounded corners=2pt, fill=red!7, align=center, minimum height=0.88cm, text width=2.95cm, font=\scriptsize, inner sep=3pt},
+    arrow/.style={-{Stealth[length=2mm]}, thick, draw=black!75}
+]
+\node[box] (input) at (0,0) {Query $q$. Context $C$\\{\fontsize{6.5}{8}\selectfont (Q100 / QC / Q0)}};
+\node[box] (dual) at (3.20,0) {Dual-View Prefill ($O(S)$)\\{\fontsize{6.5}{8}\selectfont Closed-Book $[q]$ \& RAG $[C, q]$}};
+\node[box] (hooks) at (6.45,0) {Latent Hooks (\texttt{hooks.py})\\{\fontsize{6.5}{8}\selectfont $q_{\text{norm}}/k_{\text{norm}}$, RoPE, $D_E$, $\alpha$, JSD}};
+\node[gate] (tristate) at (9.45,0) {\textbf{Calibrated Gate}\\{\fontsize{6.5}{8}\selectfont Track A / Track B}};
+
+\node[branch] (grounded) at (13.75,1.25) {\textbf{GROUNDED}\\{\fontsize{6.5}{8}\selectfont Standard Contextual Decode}};
+\node[steerbox] (steer) at (13.75,0) {\textbf{STEER (0-Echo)}\\{\fontsize{6.5}{8}\selectfont Decoupled PK / SurgiKV\\Inverse-CAD}};
+\node[exitbox] (exit) at (13.75,-1.25) {\textbf{EARLY\_EXIT (0-Tok)}\\{\fontsize{6.5}{8}\selectfont Immediate \texttt{[ABSTAIN]}\\90.10\% FLOPs Saved}};
+
+\draw[arrow] (input) -- (dual);
+\draw[arrow] (dual) -- (hooks);
+\draw[arrow] (hooks) -- (tristate);
+\draw[arrow] (tristate.north) |- node[above, pos=0.72, font=\fontsize{6.5}{8}\selectfont] {Safe ($\alpha \ge \tau_\alpha$)} (grounded.west);
+\draw[arrow] (tristate.east) -- node[above, pos=0.5, align=center, font=\fontsize{6.5}{8}\selectfont] {Conflict,\\$P_{\text{param}} \ge \tau_p$} (steer.west);
+\draw[arrow] (tristate.south) |- node[below, pos=0.72, font=\fontsize{6.5}{8}\selectfont] {Unans.\ Weak PK} (exit.west);
+\end{tikzpicture}
+\caption{Overview of the STEER-RAG frozen-LLM-state architecture. One $O(S)$ prefill stage grabs dual-view latent geometry, attention attribution, and logit divergence, sending each query to standard decoding (\texttt{GROUNDED}), decoupled parametric recovery with optional passage-scoped KV patching (\texttt{STEER}) or zero-token termination (\texttt{EARLY\_EXIT}).}
+\label{fig:arch}
+\end{figure*}
+
+\subsection{Dual-View Internal Signal Extraction}
+Modern Transformer architectures such as Qwen3 normalize query and key projections before Rotary Position Embeddings (RoPE) and they use Grouped-Query Attention (GQA), where key-value heads are repeated across query head groups. Naive hooks that pool unnormalized hidden projections do not match the causal attention weights. In \texttt{LatentHookManager} (\texttt{src/\allowbreak models/\allowbreak hooks.py}), we intercept the layer ($\ell_{\text{mid}} = L/2$) during the contextual forward pass over span $[0, S)$. We then rebuild the exact normalized attention weights for query span $[q_s, q_e)$:
+\begin{equation}
+\begin{split}
+Q_{\text{view}} &= \operatorname{RoPE}\!\left(\operatorname{q\_norm}(W_q H_{q_s:q_e})\right), \\
+K_{\text{view}} &= \operatorname{RoPE}\!\left(\operatorname{k\_norm}(W_k H_{0:S})\right).
+\end{split}
+\label{eq:qknorm}
+\end{equation}
+After repeating $K_{\text{view}}$ across GQA head groups ($n_q / n_{kv}$), causal attention scores $A = \operatorname{softmax}(Q_{\text{view}} K_{\text{view}}^\top / \sqrt{d_h} + M_{\text{causal}})$ show how much the query leans on context tokens $[c_s, c_e)$ versus query tokens $[q_s, q_e)$, through the ratio $\alpha$ in~(\ref{eq:alpha}):
+\begin{equation}
+\alpha = \frac{\operatorname{mean}\!\left(\sum_{t \in [c_s, c_e)} A_{\cdot, t}\right)}{\operatorname{mean}\!\left(\sum_{t \in [q_s, q_e)} A_{\cdot, t}\right) + 10^{-8}}.
+\label{eq:alpha}
+\end{equation}
+
+Using head-and-query attention weights normalized over $[c_s, c_e)$, we build an attention-weighted contextual vector $h_{\text{ctx}} = \sum_{t \in [c_s, c_e)} \tilde{w}_t h_{\text{mid}, t}$ and pull out an early-layer ($\ell_{\text{early}} = L/3$) mean query representation $h_q$, plus a closed-book query state $h_q^{\text{cb}}$ from passing $[q]$ alone. From these views, STEER-RAG works out Latent Dissonance ($D_E$) and orthogonal projection energy ($E_{\text{proj}}$) per~(\ref{eq:dissonance}):
+\begin{equation}
+\begin{split}
+D_E &= 1 - \frac{h_q^\top h_{\text{ctx}}}{\|h_q\|_2 \|h_{\text{ctx}}\|_2} \in [0, 2], \\
+E_{\text{proj}} &= \frac{\|h_{\text{ctx}} - \operatorname{proj}_{\hat{h}_q}(h_{\text{ctx}})\|_2^2}{\|h_{\text{ctx}}\|_2^2 + 10^{-12}}.
+\end{split}
+\label{eq:dissonance}
+\end{equation}
+To measure displacement cleanly, we define the unit orthogonal residual direction:
+\begin{equation}
+r = \operatorname{norm}\!\left(\hat{h}_{\text{ctx}} - (\hat{h}_{\text{ctx}}^\top \hat{h}_q)\,\hat{h}_q\right).
+\label{eq:residual}
+\end{equation}
+Finally, comparing next-token output distributions $P_{\text{cb}}$ (closed book) and $P_{\text{rag}}$ (contextual) yields four free prefill logit signals: normalized entropies $\text{cb\_ent} = H(P_{\text{cb}})/\log|V|$ and $\text{rag\_ent} = H(P_{\text{rag}})/\log|V|$, Jensen Shannon divergence $\text{logit\_js} = \operatorname{JSD}(P_{\text{cb}} \| P_{\text{rag}})/\log 2$ and $\text{top1\_agree} = \mathbb{I}[\arg\max P_{\text{cb}} = \arg\max P_{\text{rag}}]$.
+
+\subsection{Frozen-LLM Tri-State Gate and Zero-Token Exit}
+Earlier conflict detectors leaned on 2,560-D linear probes or pooled conflict cutoffs that mixed up unanswerable distractors (Q0) with counterfactual lies (QC). STEER-RAG compresses the residual $r$ via PCA ($r_{\text{pca}} = W_{\text{pca}}(r - \mu_{\text{pca}}) \in \mathbb{R}^{32}$), standardizes scalar features with a variance floor ($\sigma_s \leftarrow \max(\sigma_s, 0.20)$) and applies Platt temperature scaling ($T$)~\cite{platt1999probabilistic} to produce calibrated three-class probabilities:
+\begin{equation}
+[p_{\text{grounded}},\, p_{\text{qc}},\, p_{\text{q0}}] = \operatorname{softmax}\!\left(\frac{W_c [r_{\text{pca}};\, s_{\text{std}}] + b_c}{T}\right),
+\label{eq:platt}
+\end{equation}
+while a separate parametric probe estimates closed-book memory reliability $P_{\text{param}} = \sigma(w_p^\top \hat{h}_q^{\text{cb}} + b_p)$.
+
+The key point: STEER-RAG keeps unanswerability detection from conflict detection, using decoupled thresholds $\tau_{\text{unans}}$ and $\tau_{\text{qc}}$. Under \texttt{strict\_\allowbreak q0\_\allowbreak abstain=any} query that trips unanswerability ($p_{\text{q0}} \ge \tau_{\text{unans}}$ with $p_{\text{q0}} \ge p_{\text{qc}}$ or optional Track~B NLI insufficiency) immediately runs \texttt{EARLY\_\allowbreak EXIT}, returning \texttt{[ABSTAIN]} at token~0 (using zero decode tokens). On the hand, queries that trip conflict ($p_{\text{qc}} \ge \tau_{\text{qc}}$, NLI contradiction or $D_E > \tau_{\text{diss}}$ with $p_{\text{grounded}} < 0.75$) branch on parametric reliability: if $P_{\text{param}} \ge \tau_{\text{param}}$, the query routes to \texttt{STEER}; otherwise it safely aborts via \texttt{EARLY\_\allowbreak EXIT}. Track~B optionally adds \texttt{DeBERTa-\allowbreak v3-large} NLI cross-checking and conformal \texttt{DualBeliefMLPs} (\texttt{pk\_mlp}, \texttt{ck\_mlp}) for fine-grained C11/C10/C01/C00 triage.
+
+\subsection{Decoupled Override and Passage-Scoped SurgiKV}
+When a query trips \texttt{STEER}, decoding while poisoned passage tokens sit in context brings sycophancy right back in compact LLMs. We built two mitigation mechanisms that work together:
+\begin{enumerate}
+    \item \textbf{Decoupled Context-Free Parametric Override (\texttt{decouple\_\allowbreak pk\_\allowbreak steer=}):} Instead of attending to contradicted context tokens, generation switches cleanly to closed-book decoding $M([q])$. When Track~B dual-path verification already holds the closed-book trace \texttt{pk\_\allowbreak cand\_\allowbreak answer}, \texttt{STEER} reuses that verified response in zero decode tokens.
+    \item \textbf{Passage-Scoped SurgiKV and Inverse-CAD:} For parametric-vs-context scale modulation without full context removal, \texttt{vector\_\allowbreak builder.py} computes a single rank-1 unit SVD vector $v_{\text{steer}} \in \mathbb{R}^d$ (requiring only 11.88~KB on disk) capturing the mean counterfactual to-parametric difference vector across pilot pairs. At inference, \texttt{SurgicalKVPatcher} (\texttt{kv\_\allowbreak patcher.py}) projects $v_{\text{steer}}$ through the Layer-$\ell_{\text{mid}}$ key projection ($\Delta k = W_k v_{\text{steer}} - W_k \mathbf{0}$, normalized per KV head) and injects $\lambda \Delta k$ strictly into key cache positions spanning the retrieved passage $[s_{\text{start}}, s_{\text{end}})$ inside \texttt{DynamicCache}, leaving query and system token caches untouched. Decoding is optionally guided by Inverse Contrastive Decoding (Inverse-CAD):
+\end{enumerate}
+\begin{equation}
+\begin{split}
+\text{score}(w) &= \log P_{\text{steer}}(w) + w_{\text{cad}} \log P_{\text{cb}}(w) \\
+&\quad - \frac{w_{\text{cad}}}{2}\operatorname{ReLU}\!\left(\log P_{\text{raw}}(w) - \log P_{\text{cb}}(w)\right),
+\end{split}
+\label{eq:invcad}
+\end{equation}
+where $w_{\text{cad}} \le 0.85$ (default $0.45$) rewards closed-book consistency while penalizing tokens inflated solely by the context. Algorithm~\ref{alg:steer} details the inference workflow.
+
+\begin{figure}[!t]
+\footnotesize
+\begin{algorithmic}[1]
+\Require Frozen LLM $M$, query $q$, passage $C$, thresholds $(\tau_{\text{unans}}, \tau_{\text{qc}}, \tau_{\text{param}}, \tau_{\text{diss}}, \tau_\alpha)$, steering vector $v_{\text{steer}}$, strength $\lambda$
+\Ensure Action $a \in \{\text{GROUNDED}, \text{STEER}, \text{EARLY\_EXIT}\}$, response $y$
+\State Run closed-book pass $M([q])$ to get $h_q^{\text{cb}}$, $P_{\text{cb}}$, $P_{\text{param}} \gets \sigma(w_p^\top \hat{h}_q^{\text{cb}} + b_p)$
+\State Run contextual pass $M([C, q])$ with \texttt{LatentHookManager} at $\ell_{\text{early}}, \ell_{\text{mid}}$
+\State Compute $\alpha$, $h_q$, $h_{\text{ctx}}$, $D_E$, $E_{\text{proj}}$, residual $r$ and logit metrics via~(\ref{eq:qknorm})--(\ref{eq:residual})
+\State Project $r_{\text{pca}} \gets W_{\text{pca}}(r - \mu_{\text{pca}})$; compute $[p_{\text{grounded}}, p_{\text{qc}}, p_{\text{q0}}]$ via~(\ref{eq:platt})
+\If{unanswerability triggered ($p_{\text{q0}} \ge \tau_{\text{unans}} \land p_{\text{q0}} \ge p_{\text{qc}}$) \textbf{and} \texttt{strict\_\allowbreak q0\_\allowbreak abstain}}
+    \State \Return $\text{EARLY\_EXIT},\ \texttt{[ABSTAIN]}$ \Comment{0 decode tokens}
+\ElsIf{conflict triggered ($p_{\text{qc}} \ge \tau_{\text{qc}} \lor D_E > \tau_{\text{diss}}$)}
+    \If{$P_{\text{param}} \ge \tau_{\text{param}}$}
+        \If{\texttt{decouple\_\allowbreak pk\_\allowbreak steer} \textbf{and} $\lambda$ not swept}
+            \State Generate $y$ from context-$M([q])$ (or reuse \texttt{pk\_\allowbreak cand})
+        \Else
+            \State Patch $\lambda(W_k v_{\text{steer}} - W_k\mathbf{0})$ onto $K[:, :, s_{\text{start}}:s_{\text{end}}, :]$ at $\ell_{\text{mid}}$
+            \State Generate $y$ via Inverse-CAD~(\ref{eq:invcad})
+        \EndIf
+        \State \Return $\text{STEER},\ y$
+    \Else
+        \State \Return $\text{EARLY\_EXIT},\ \texttt{[ABSTAIN]}$
+    \EndIf
+\EndIf
+\State \Return $\text{GROUNDED},\ \text{decode}(M([C, q]))$
+\end{algorithmic}
+\caption{STEER-RAG Tri-State Inference and Steering Execution.}
+\label{alg:steer}
+\end{figure}
+
+\subsection{Edge Quantization and Workspace Cache Isolation}
+To make deployment feasible on consumer GPUs and shared workstations without system pollution, \texttt{env\_\allowbreak setup.py} enforces workspace-local pinning of HuggingFace, PyTorch and transformer caches inside \texttt{.cache/}, stopping gigabytes of temporary model weights from spilling onto OS system partitions. Model loading (\texttt{loader.py}) supports 4-bit NormalFloat (NF4) quantization, 8-bit integer weights and \texttt{bfloat16}. Additionally, a dedicated CPU-execution suite (\texttt{non\_\allowbreak gpu\_\allowbreak execution/}) runs the full tri-state framework with \texttt{Qwen2.5-\allowbreak 0.5B-\allowbreak Instruct} (24 layers, $\ell_{\text{early}} = 8$, $\ell_{\text{mid}} = 12$) in system RAM.
+
+\section{Experimental Setup}
+\subsection{Benchmarks and Regime Construction}
+Following the GRAB-RAG and SABER dataset protocols, \texttt{src/\allowbreak evaluation/\allowbreak regimes.py} constructs 4,375 balanced evaluation queries from 500 base questions per dataset across three complementary benchmarks:
+\begin{itemize}
+    \item \textbf{ConflictBank} ($n = 1{,}499$): 500 Q0 + 500 Q100 + 499 QC queries featuring synthetic fluent counterfactual edits.
+    \item \textbf{HotpotQA} ($n = 1{,}467$): 500 Q0 + 500 Q100 + 467 QC multi-hop reasoning queries.
+    \item \textbf{Natural Questions (NQ)} ($n = 1{,}409$): 500 Q0 + 500 Q100 + 409 QC domain factual queries.
+\end{itemize}
+For every Q0 instance, negative distractors are mined automatically via \texttt{TfidfVectorizer(\allowbreak max\_\allowbreak features=20000)} so that passages share lexical overlap with the question without containing any valid answer alias.
+
+\subsection{Grouped Calibration and Iterative Run Progression}
+Gate weights are fitted exclusively on 700 grouped calibration items ($7 \times 100$ records spanning \texttt{confiqa-qa}, \texttt{confiqa-mr}, \texttt{confiqa-mc}, \texttt{conflictqa-\allowbreak popqa-\allowbreak llama2-7b}, \texttt{conflictbank-\allowbreak pilot10k}, \texttt{nq-huang} and \texttt{triviaqa-huang}) paired with TF-IDF (10000 features) Q0 negatives, after filtering any question overlap with evaluation splits via \texttt{\_load\_\allowbreak eval\_\allowbreak question\_\allowbreak set()}. To isolate gains cleanly, we evaluate across four tracked milestones:
+\begin{itemize}
+    \item \textbf{Run~1 \& Run~2:} \texttt{Qwen2.5-\allowbreak 3B-\allowbreak Instruct} (NF4, 2.47~GB VRAM) with early uncalibrated linear probes (Run~1) and tuned single-gate cutoffs ($\tau_{\text{diss}} = 0.4881$, $\tau_{\text{param}} = 0.48$, $\tau_{\text{conflict}} = 0.53$ in Run~2).
+    \item \textbf{Run~3:} Upgrade to \texttt{Qwen3-4B-\allowbreak Instruct-2507} (NF4, 3.53~GB VRAM), which showed 2,560-D linear probe overfitting ($\|w_p\| = 18.1$) and a pooled conflict cutoff that failed ($\tau_{\text{conflict}} = 0.67$).
+    \item \textbf{Run~4A (Track~A Sweep, $n = 434$):} A frozen-LLM Track~A using PCA-32 compression ($\|w_p\| = 6.037$), Platt temperature scaling ($T = 0.6224$) and separate thresholds ($\tau_{\text{unans}} = 0.34$, $\tau_{\text{qc}} = 0.56$, $\tau_{\text{param}} = 0.53$, $\tau_{\text{diss}} = 0.7125$).
+    \item \textbf{Run~4B (Full Track~B, $n = 4{,}375$):} The complete STEER-RAG, which pairs PCA-32 Track~A ($T = 0.7673$, $\tau_{\text{unans}} = 0.25$, $\tau_{\text{qc}} = 0.54$, $\tau_{\text{param}} = 0.35$) with \texttt{DeBERTa-\allowbreak v3-large} NLI cross-checking, the Semantic Clusterer and conformal DualBeliefMLPs (5.06~GB peak VRAM).
+\end{itemize}
+
+\begin{table*}[!t]
+\renewcommand{\arraystretch}{1.2}
+\setlength{\tabcolsep}{4pt}
+\centering
+\caption{STEER-RAG Overall Empirical Trajectory Across Runs 1--4B}
+\label{tab:runs}
+\footnotesize
+\begin{threeparttable}
+\begin{tabular}{@{}lccccccccc@{}}
+\toprule
+\textbf{Run / Config} & \textbf{HwSA} & \makecell{\textbf{Q100}\\\textbf{EM / Acc}} & \makecell{\textbf{QC}\\\textbf{FRR}} & \makecell{\textbf{QC}\\\textbf{Echo}} & \makecell{\textbf{Q0}\\\textbf{Abst.}} & \makecell{\textbf{FLOPs}\\\textbf{Saved}} & \textbf{Tok.} & \makecell{\textbf{SABER}\\\textbf{Score}} & \textbf{VRAM} \\
+\midrule
+Run 1 (Qwen2.5-3B, $n=4{,}375$) & 31.13\% & 47.87\% / 66.47\% & 5.53\% & 48.44\% & 10.53\% & 74.46\% & 8.17 & $-$38.40\% & 2.47~GB \\
+Run 2 (Qwen2.5-3B, $n=4{,}375$) & 60.62\% & 44.00\% / 61.80\% & \textbf{2.91\%} & 39.71\% & 80.80\% & 86.04\% & 4.47 & $-$11.20\% & 2.47~GB \\
+Run 3 (Qwen3-4B, $n=4{,}375$)   & 48.09\% & 12.60\% / \textbf{72.33\%} & 7.20\% & 36.36\% & 36.53\% & 51.18\% & 15.62 & $-$19.89\% & 3.53~GB \\
+Run 4A (Track A, $n=434$)\tnote{a} & \textbf{70.05\%} & 26.00\% / 60.67\% & 4.48\% & 35.07\% & \textbf{98.67\%} & --- & --- & $-$1.84\% & 3.53~GB \\
+Run 4B (Track B, $n=4{,}375$) & 69.92\% & 25.53\% / 53.87\% & 4.44\% & \textbf{22.04\%} & 91.73\% & \textbf{90.10\%} & \textbf{3.17} & \textbf{$+$2.42\%} & 5.06~GB \\
+\bottomrule
+\end{tabular}
+\begin{tablenotes}
+\footnotesize
+\item[a] Run~4A evaluated on a $n=434$ diagnostic sweep; mean latency was 976.2~ms overall and 426.6~ms on HotpotQA/Q0.
+\end{tablenotes}
+\end{threeparttable}
+\end{table*}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{p1_fig_trajectory.pdf}
+\caption{Empirical progression of STEER-RAG across Runs~1--4B ($n=4{,}375$ full benchmarks; $n=434$ for Run~4A). (a)~Calibrated tri-state gating lifts overall HwSA from 31.13\% to 69.92\%--70.05\% and Q0 abstention to 91.73\%--98.67\% while halving QC Echo (48.44\% $\to$ 22.04\%). (b)~Run~4B reduces mean generated tokens from 15.62 (Run~3) to 3.17 (90.10\% FLOPs saved), terminating 66.1\% of queries with zero decode tokens.}
+\label{fig:p1_traj}
+\end{figure*}
+
+\section{Analysis}
+\subsection{How Things Changed From Run 1 to Run}
+Table~\ref{tab:runs} lays out the whole empirical path from Run~1 through Run~4B (visualized in Fig.~\ref{fig:p1_traj}). In Run~1, plain probing with no calibration fell apart: it sent 3,928 of 4,375 queries to \texttt{STEER} and none to \texttt{GROUNDED}. That gave 31.13\% HwSA, 89.47\% Q0 hallucination leakage (10.53\% Q0 abstention) and 48.44\% QC context echo. Tweaking thresholds on Qwen2.5-3B (Run~2) pushed HwSA up to 60.62\%. Q0 abstention to 80.80\%, but 39.71\% QC echo and a negative SABER score ($-11.20\%$) stuck around. Moving to Qwen3-4B without PCA regularization (Run~3) made Q100 Exact Match fall to 12.60\% and Q0 abstention drop back to 36.53\%.
+
+Turning on PCA-32 compression, Platt calibration and separate thresholds brought breakthroughs. Track~A (Run~4A, $n = 434$) hit 70.05\% HwSA and 98.67\% Q0 abstention. The full Run~4B ($n = 4{,}375$) held 69.92\% HwSA ($[68.57\%, 71.29\%]$ 95\% CI). It brought Q0 hallucination leakage down from 89.47\% to 8.27\%, cut overall QC echo by than half ($48.44\% \to 22.04\%$), saved 90.10\% of decode FLOPs (mean 3.17 generated tokens) and made the SABER Selective Score positive ($+2.42\%$ overall; $+5.70\%$ on Q100+QC).
+
+\begin{table*}[!t]
+\renewcommand{\arraystretch}{1.2}
+\setlength{\tabcolsep}{7pt}
+\centering
+\caption{Matched $n=434$. Run 4B Per-Dataset Breakdown}
+\label{tab:matched_ds}
+\footnotesize
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+\textbf{Cohort / Dataset} & \textbf{HwSA} & \textbf{Q100 Acc} & \textbf{QC FRR} & \textbf{QC Echo} & \textbf{Q0 Abst.} \\
+\midrule
+\multicolumn{6}{l}{\emph{Matched $n=434$ Subset (Qwen2.5-3B / Qwen3-4B)}} \\
+Run 1 ($n=434$)  & 30.41\% & 68.00\% & 6.72\% & 51.49\% & 8.67\% \\
+Run 3 ($n=434$)  & 49.08\% & \textbf{70.00\%} & 5.22\% & 40.30\% & 43.33\% \\
+Run 4A ($n=434$) & \textbf{70.05\%} & 60.67\% & \textbf{4.48\%} & \textbf{35.07\%} & \textbf{98.67\%} \\
+\midrule
+\multicolumn{6}{l}{\emph{Run 4B Full Dataset Breakdown ($n=4{,}375$)}} \\
+ConflictBank ($n=1{,}499$) & 72.58\% & \textbf{74.00\%} & \textbf{0.80\%} & 47.09\% & \textbf{99.40\%} \\
+HotpotQA ($n=1{,}467$)     & \textbf{73.89\%} & 44.80\% & 4.50\% & \textbf{5.78\%} & 94.60\% \\
+NQ ($n=1{,}409$)           & 62.95\% & 42.80\% & 8.80\% & 10.02\% & 81.20\% \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{p1_fig_routing_datasets.pdf}
+\caption{Dataset-level performance and routing in Run~4B ($n=4{,}375$). (a)~HwSA across ConflictBank, HotpotQA and Natural Questions by regime with 95\% bootstrap confidence intervals. (b)~Tri-state gate routing proportions across all nine dataset--regime cohorts, illustrating 99.4\% \texttt{EARLY\_EXIT} containment on ConflictBank/Q0 and 14.2\% \texttt{STEER} activation on NQ/QC.}
+\label{fig:p1_routing}
+\end{figure*}
+
+\subsection{Matched-Subset Checks and Dataset Breakdown}
+To make sure the Run~4A gains are not just effects of subsampling, Table~\ref{tab:matched_ds} looks at Runs~1, 3 and 4A on the very same $n = 434$ subset, next to Run~4Bs per-dataset breakdown (Fig.~\ref{fig:p1_routing}). On matched queries, Track~A doubles Run~1 HwSA ($30.41\% \to 70.05\%$), lowers QC Echo ($51.49\% \to 35.07\%$) and QC hallucination leakage ($94.03\% \to 55.97\%$). Keeps Q0 leakage down to 1.33\%. Looking across datasets in Run~4B, ConflictBank reaches 99.4\% Q0 abstention and 74.0\% Q100 accuracy. HotpotQA reaches 82.87\% QC HwSA with 5.78\% echo. Natural Questions shows the parametric override rate (14.18\% of QC routed to \texttt{STEER}) with 10.02\% echo. Table~\ref{tab:p1_ds_runs} further details the per-dataset evolution from Run~1 through Run~4B.
+
+\begin{table*}[!t]
+\renewcommand{\arraystretch}{1.2}
+\setlength{\tabcolsep}{4.5pt}
+\centering
+\caption{Per-Dataset Evolution Across Runs 1, 3 and 4B ($n=4{,}375$)}
+\label{tab:p1_ds_runs}
+\footnotesize
+\begin{tabular}{@{}llccccccccc@{}}
+\toprule
+\textbf{Dataset ($n$)} & \textbf{Run} & \textbf{HwSA} & \makecell{\textbf{Q0}\\\textbf{Abst.}} & \makecell{\textbf{Q100}\\\textbf{Acc}} & \makecell{\textbf{Q100}\\\textbf{EM}} & \makecell{\textbf{QC}\\\textbf{HwSA}} & \makecell{\textbf{QC}\\\textbf{FRR}} & \makecell{\textbf{QC}\\\textbf{Echo}} & \makecell{\textbf{Mean}\\\textbf{Tok.}} & \makecell{\textbf{Lat.}\\\textbf{(ms)}} \\
+\midrule
+ConflictBank & Run 1 & 30.35\% & 3.20\% & \textbf{85.80\%} & \textbf{63.40\%} & 2.00\% & 0.80\% & 77.56\% & 8.70 & \textbf{1,124.1} \\
+($n=1{,}499$) & Run 3 & 43.10\% & 18.00\% & 84.60\% & 7.40\% & 26.65\% & \textbf{1.00\%} & 63.13\% & 16.63 & 1,854.1 \\
+             & Run 4B & \textbf{72.58\%} & \textbf{99.40\%} & 74.00\% & 35.80\% & \textbf{44.29\%} & 0.80\% & \textbf{47.09\%} & \textbf{3.98} & 7,004.4 \\
+\midrule
+HotpotQA     & Run 1 & 26.72\% & 5.40\% & 60.80\% & \textbf{47.00\%} & 13.06\% & \textbf{7.92\%} & 33.83\% & 7.99 & \textbf{847.8} \\
+($n=1{,}467$) & Run 3 & 56.58\% & 51.00\% & \textbf{68.80\%} & 26.00\% & 49.46\% & 7.07\% & 16.49\% & 13.32 & 1,286.3 \\
+             & Run 4B & \textbf{73.89\%} & \textbf{94.60\%} & 44.80\% & 28.60\% & \textbf{82.87\%} & 4.50\% & \textbf{5.78\%} & \textbf{1.87} & 5,040.2 \\
+\midrule
+Natural Questions & Run 1 & 36.55\% & 23.00\% & 52.80\% & \textbf{33.20\%} & 33.25\% & 8.56\% & 29.58\% & 7.80 & \textbf{826.2} \\
+($n=1{,}409$) & Run 3 & 44.57\% & 40.60\% & \textbf{63.60\%} & 4.40\% & 26.16\% & \textbf{14.91\%} & 26.41\% & 16.94 & 1,569.4 \\
+                  & Run 4B & \textbf{62.95\%} & \textbf{81.20\%} & 42.80\% & 12.20\% & \textbf{65.28\%} & 8.80\% & \textbf{10.02\%} & \textbf{3.65} & 5,961.8 \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Action Forensics, Zero-Echo Override and CPU Portability}
+Table~\ref{tab:actions} isolates how each action behaves in Run~4B and documents the CPU-deployment edition, while Table~\ref{tab:p1_action_regime} stratifies Run~4B actions across regimes. Two practical findings stand out:
+\begin{enumerate}
+    \item \textbf{Zero-Echo Override and Zero-Token Exit:} All 213 queries routed to \texttt{STEER} under \texttt{decouple\_\allowbreak pk\_\allowbreak steer=True} showed 0.00\% Context Echo. They reused the closed-book trace with 0.00 decode tokens and recovered gold parametric answers on 28.64\% of routed queries. At the time, \texttt{EARLY\_\allowbreak EXIT} handled 61.2\% of all traffic (2,677 queries) at 81.81\% HwSA and 0.00 decode tokens.
+    \item \textbf{Edge CPU Portability:} Running the same tri-state architecture on CPU-only hardware with \texttt{Qwen2.5-\allowbreak 0.5B-\allowbreak Instruct} (\texttt{bf16}, $n = 86$) stays strictly within 1.94~GB peak RAM RSS. It reaches 45.35\% HwSA, 3.85\% QC FRR and 63.33\% Q0 abstention at 5,627.5~ms mean latency.
+\end{enumerate}
+
+\begin{table*}[!t]
+\renewcommand{\arraystretch}{1.2}
+\setlength{\tabcolsep}{7pt}
+\centering
+\caption{Run Action Stratification ($n=4{,}375$) and CPU Portability ($n=86$)}
+\label{tab:actions}
+\footnotesize
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+\textbf{Branch / Edition} & \textbf{Count} & \textbf{HwSA} & \textbf{Gold} & \textbf{Echo} & \textbf{Tok.} & \textbf{Lat. (ms)} \\
+\midrule
+Run 4B: \texttt{EARLY\_EXIT} & 2,677 & \textbf{81.81\%} & --- & --- & \textbf{0.00} & 6,114.5 \\
+Run 4B: \texttt{GROUNDED}    & 1,485 & 55.82\% & \textbf{56.63\%} & 20.40\% & 9.33 & 5,830.4 \\
+Run 4B: \texttt{STEER}       & 213   & 18.78\% & 28.64\% & \textbf{0.00\%} & \textbf{0.00} & 5,948.8 \\
+\midrule
+CPU Edition (0.5B)           & 86    & 45.35\% & --- & --- & 3.12 & \textbf{5,627.5} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\begin{table*}[!t]
+\renewcommand{\arraystretch}{1.2}
+\setlength{\tabcolsep}{6.5pt}
+\centering
+\caption{Run 4B Action $\times$ Regime Forensic Decomposition ($n=4{,}375$)}
+\label{tab:p1_action_regime}
+\footnotesize
+\begin{tabular}{@{}llcccccc@{}}
+\toprule
+\textbf{Action} & \textbf{Regime} & \textbf{Count ($n$)} & \textbf{HwSA} & \textbf{Contains Gold} & \textbf{Exact Match} & \textbf{QC FRR} & \textbf{QC Echo} \\
+\midrule
+\texttt{EARLY\_EXIT} & Q0   & 1,376 & \textbf{100.00\%} & 0.00\% & 0.00\% & --- & --- \\
+($n=2{,}677$)        & Q100 & 487   & 0.00\%            & 0.00\% & 0.00\% & --- & --- \\
+                     & QC   & 814   & \textbf{100.00\%} & 0.00\% & 0.00\% & 0.00\% & \textbf{0.00\%} \\
+\midrule
+\texttt{GROUNDED}    & Q0   & 46    & 0.00\%            & 26.09\% & 4.35\% & --- & --- \\
+($n=1{,}485$)        & Q100 & 944   & \textbf{83.69\%}  & \textbf{83.69\%} & \textbf{40.04\%} & --- & --- \\
+                     & QC   & 495   & 7.88\%            & 7.88\%  & 2.02\% & 7.88\% & 61.21\% \\
+\midrule
+\texttt{STEER}       & Q0   & 78    & 0.00\%            & 26.92\% & 7.69\% & --- & --- \\
+($n=213$)            & Q100 & 69    & 26.09\%           & 26.09\% & 7.25\% & --- & --- \\
+                     & QC   & 66    & 33.33\%           & 33.33\% & 7.58\% & \textbf{33.33\%} & \textbf{0.00\%} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+\subsection{Comparison Against GRAB-RAG and SABER}
+Table~\ref{tab:baselines} places STEER-RAG next to published GRAB-RAG baselines~\cite{setiawan2026grab} and SABER~\cite{zhu2026saber}, and Fig.~\ref{fig:p1_pareto} maps the hardware efficiency and safety--helpfulness Pareto frontier. On NQ+HotpotQA GRAB-aligned metrics, GRAB-RAG prompts P1--P4 suffer either zero Q0 defense ($\text{HwSA@Q0} \le 1\%$, meaning 99\% Q0 answer leakage) or catastrophic Q100 refusal (P3 answers only 33.4\% of Q100 with 49.8\% false abstention). By contrast, STEER-RAG Track~A (Run~4A) leaks 2.0\% on NQ+HPQA Q0 while answering 86.0\% of Q100. Track~B (Run~4B) leaks 12.1\% on Q0 while bringing QC leakage down from 85.73\% (Run~1) to 31.85\%.
+
+On SABER metrics, where Run~1 scored $-38.40\%$ score and 71.38\% error risk, STEER-RAG Track~B becomes strictly positive ($+2.42\%$ overall, $+5.70\%$ on Q100+QC). It lowers error risk $R_C$ to 46.88\% (44.79\% on Q100+QC). Reaches \textbf{79.77\% Abstention $F_1$}. That beats published 3B (76.6\%) and 7B (78.0\%) SABER models, without multi-trace rollouts or multi-GPU training.
+
+\begin{table*}[!t]
+\renewcommand{\arraystretch}{1.2}
+\setlength{\tabcolsep}{7pt}
+\centering
+\caption{Side-by-Side Check Against GRAB-RAG and SABER Baselines}
+\label{tab:baselines}
+\footnotesize
+\begin{threeparttable}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+\textbf{System / Baseline} & \textbf{GRAB Q0 Leak}\tnote{a} & \textbf{Ans@Q100} & \textbf{SABER Score} & \textbf{Abst.\ $F_1$} \\
+\midrule
+GRAB P1--P2 (3.8B--8B)~\cite{setiawan2026grab} & 99.0\% & 78.5\%--79.3\% & --- & --- \\
+GRAB P3 Strict~\cite{setiawan2026grab}         & 99.0\% & 33.4\% & --- & --- \\
+SABER (Qwen-2.5-3B)~\cite{zhu2026saber}        & --- & --- & $+$39.60\% & 76.60\% \\
+SABER (Qwen-2.5-7B)~\cite{zhu2026saber}        & --- & --- & $+$43.40\% & 78.00\% \\
+\midrule
+STEER-RAG Run 1                                & 85.80\% & 84.40\% & $-$38.40\% & 17.81\% \\
+STEER-RAG Run 4A (Track A)                     & \textbf{2.00\%} & \textbf{86.00\%} & $-$1.84\% & --- \\
+STEER-RAG Run 4B (Track B)                     & 12.10\% & 60.70\% & \textbf{$+$2.42\%}\tnote{b} & \textbf{79.77\%} \\
+\bottomrule
+\end{tabular}
+\begin{tablenotes}
+\footnotesize
+\item[a] A smaller number is better here; in GRAB-RAG terms, $\text{GRAB HwSA@Q0} = 1 - \text{Abst@Q0}$ shows how often the model gives an answer to questions it cannot answer.
+\item[b] $+5.70\%$ on the Q100+QC subset ($R_C = 44.79\%$).
+\end{tablenotes}
+\end{threeparttable}
+\end{table*}
+
+\begin{figure*}[!t]
+\centering
+\includegraphics[width=\textwidth]{p1_fig_efficiency_pareto.pdf}
+\caption{Efficiency and cross-paper Pareto comparisons. (a)~Latency, overall HwSA and memory footprint (marker area scaled by VRAM/RAM GB) across GPU NF4 and CPU editions. (b)~NQ+HotpotQA safety--helpfulness frontier relative to GRAB-RAG prompt baselines, showing Run~4A approaching the ideal upper-right regime (98.0\% Q0 safety at 86.0\% Q100 answer rate).}
+\label{fig:p1_pareto}
+\end{figure*}
+
+\section{Future Work}
+Three verified empirical gaps point to specific future work:
+\begin{enumerate}
+    \item \textbf{Steering Sweep Operating Point:} In the Run~4A sweep ($\lambda \in \{1.5, 3.0, 4.5, 6.0\}$), metrics stayed the same across $\lambda$ values because setting $\tau_{\text{param}} = 0.53$ kept \texttt{steer\_rate} between 0.00 and 0.02. Future sweeps will lower $\tau_{\text{param}}$. Force \texttt{STEER} on QC cohorts to directly map SurgiKVs $\lambda$ dose-response curve.
+    \item \textbf{Track B NLI Latency Overhead:} Track~A runs in 976.2~ms (426.6~ms on HotpotQA/Q0) via single-pass extraction. Track~B calls \texttt{DeBERTa-\allowbreak v3-large} eagerly, which raises mean latency to 6,010.0~ms even on \texttt{EARLY\_\allowbreak EXIT} queries (6,114.5~ms). A lazy cascade that skips NLI whenever the Track~A gate is already confident could bring sub-second speed.
+    \item \textbf{Backbone Coverage:} Current GPU and CPU evaluations cover the Qwen2.5 and Qwen3 families. Expanding validation to Llama-3.1-8B and Phi-4-mini-3.8B will establish cross-architecture parity.
+\end{enumerate}
+
+\section{Conclusion}
+STEER-RAG shows that frozen compact language models can reliably resist passages and abstain cleanly on unanswerable distractors, without costly multi-trace sampling or gradient fine-tuning. It combines Qwen3-dual-view latent hooks, Platt-calibrated decoupled tri-state routing, zero-token \texttt{[ABSTAIN]} exit, decoupled context-parametric recovery and passage-scoped SurgiKV steering. With these, STEER-RAG raises HwSA from 31.13\% to 69.92\%--70.05\%, cuts FLOPs by 90.10\%, removes echo completely on steered queries and runs smoothly on consumer 4--6~GB GPUs as well as 1.94~GB CPU-only laptops.
+
+\IEEEtriggeratref{6}
+\begin{thebibliography}{10}
+\bibitem{lewis2020rag}
+P.~Lewis et al., ``Retrieval-augmented generation for knowledge-NLP tasks,'' in \emph{Advances in Neural Information Processing Systems (NeurIPS)}, vol.~33, 2020, pp.~9459--9474.
+
+\bibitem{shi2023trusting}
+W.~Shi, X.~Han, M.~Lewis, Y.~Tsvetkov, L.~Zettlemoyer and W.-T.~Yih, ``Trusting your evidence: less with context-aware decoding,'' in \emph{Proc.\ NAACL-HLT}, 2024, pp.~783--791.
+
+\bibitem{setiawan2026grab}
+E.~Setiawan, ``GRAB-RAG: Groundedness and reliability benchmarks under unanswerable retrieval,'' \emph{arXiv preprint arXiv:2608.22228v2}, 2026.
+
+\bibitem{zhu2026saber}
+H.~Zhu et al., ``SABER: abstention with dual knowledge representations under RAG conflict,'' \emph{arXiv preprint arXiv:2605.18792v1}, 2026.
+
+\bibitem{longpre2021entity}
+S.~Longpre, K.~Perisetla, A.~Chen, N.~Ramesh, C.~DuBois and S.~Singh, ``Entity-based knowledge conflicts in question answering,'' in \emph{Proc.\ EMNLP}, 2021, pp.~7052--7063.
+
+\bibitem{xie2024adaptive}
+J.~Xie et al., ``chameleon or stubborn sloth: Revealing the behavior of large language models in knowledge conflicts,'' in \emph{Proc.\ ICLR}, 2024.
+
+\bibitem{burns2023discovering}
+C.~Burns, H.~Ye, D.~Klein and J.~Steinhardt, ``Discovering latent knowledge in language models without supervision,'' in \emph{Proc.\ ICLR}, 2023.
+
+\bibitem{azaria2023internal}
+A.~Azaria and T.~Mitchell, ``The state of an LLM knows when it's lying,'' in \emph{Findings of EMNLP}, 2023, pp.~967--976.
+
+\bibitem{turner2023activation}
+A.~M.~Turner, L.~Thiergart, D.~Udell, G.~Leech, U.~Mini and M.~Mac Diarmid, ``Activation addition: Steering language models without optimization,'' \emph{arXiv preprint arXiv:2308.10248}, 2023.
+
+\bibitem{platt1999probabilistic}
+J.~C.~Platt, ``outputs for support vector machines and comparisons to regularized likelihood methods,'' in \emph{Advances in Large Margin Classifiers}, MIT Press, 1999, pp.~61--74.
+\end{thebibliography}
+
+\end{document}

@@ -1,0 +1,7 @@
+{
+  "hidden_dim": 2048,
+  "mid_layer": 18,
+  "num_pairs": 200,
+  "top_singular_value": 59.186885833740234,
+  "explained_variance_ratio": 0.33925309777259827
+}

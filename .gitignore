@@ -1,0 +1,28 @@
+# Python & Virtual Environments
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.ipynb_checkpoints/
+venv/
+python312/
+.venv/
+env/
+
+# Local Model Caches & Temporary Files (Zero-C-Drive Isolation)
+.cache/
+*.tmp
+*.log
+
+# Raw External Datasets (multi-GB / reproducible from HF & upstream repos)
+conflictbank/
+hotpotqa/
+natural_questions/
+SABER-GRAB/
+
+# OS & Editor Artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

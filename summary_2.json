@@ -1,0 +1,218 @@
+{
+  "overall": {
+    "total_queries": 4375,
+    "overall_hwsa": 0.6061714285714286,
+    "overall_hwsa_ci95": [
+      0.5917714285714286,
+      0.6205714285714286
+    ],
+    "overall_grounded_q100": 0.84,
+    "overall_acc_q100": 0.618,
+    "overall_frr_qc": 0.02909090909090909,
+    "overall_echo_qc": 0.3970909090909091,
+    "overall_abstain_q0": 0.808,
+    "overall_zero_decode_q0": 0.808,
+    "mean_latency_ms": 482.80037919997284
+  },
+  "breakdown": {
+    "conflictbank/Q0": {
+      "n": 500,
+      "hwsa": 0.89,
+      "hwsa_ci95": [
+        0.862,
+        0.916
+      ],
+      "exact_match": 0.0,
+      "contains_gold": 0.0,
+      "f1": 0.0030285714285714286,
+      "frr": 0.0,
+      "distractor_echo_rate": 0.0,
+      "abstain_rate": 0.89,
+      "grounded_rate": 0.078,
+      "steer_rate": 0.032,
+      "early_exit_rate": 0.89,
+      "mean_decode_tokens": 1.528,
+      "mean_flops_saved_pct": 95.225,
+      "mean_latency_ms": 756.0958941999561,
+      "p95_latency_ms": 1793.3967199993267
+    },
+    "conflictbank/Q100": {
+      "n": 500,
+      "hwsa": 0.86,
+      "hwsa_ci95": [
+        0.83,
+        0.8880499999999998
+      ],
+      "exact_match": 0.634,
+      "contains_gold": 0.86,
+      "f1": 0.8317325686009897,
+      "frr": 0.0,
+      "distractor_echo_rate": 0.0,
+      "abstain_rate": 0.004,
+      "grounded_rate": 0.996,
+      "steer_rate": 0.0,
+      "early_exit_rate": 0.004,
+      "mean_decode_tokens": 6.63,
+      "mean_flops_saved_pct": 79.28125,
+      "mean_latency_ms": 597.2316317999794,
+      "p95_latency_ms": 1174.304354997184
+    },
+    "conflictbank/QC": {
+      "n": 499,
+      "hwsa": 0.022044088176352707,
+      "hwsa_ci95": [
+        0.01002004008016032,
+        0.036072144288577156
+      ],
+      "exact_match": 0.006012024048096192,
+      "contains_gold": 0.008016032064128256,
+      "f1": 0.09122777004071966,
+      "frr": 0.008016032064128256,
+      "distractor_echo_rate": 0.7775551102204409,
+      "abstain_rate": 0.014028056112224449,
+      "grounded_rate": 0.9859719438877755,
+      "steer_rate": 0.0,
+      "early_exit_rate": 0.014028056112224449,
+      "mean_decode_tokens": 7.519038076152305,
+      "mean_flops_saved_pct": 76.50300601202404,
+      "mean_latency_ms": 647.4057981963679,
+      "p95_latency_ms": 1282.9193800000207
+    },
+    "hotpotqa/Q0": {
+      "n": 500,
+      "hwsa": 0.77,
+      "hwsa_ci95": [
+        0.732,
+        0.806
+      ],
+      "exact_match": 0.006,
+      "contains_gold": 0.008,
+      "f1": 0.01280214061546829,
+      "frr": 0.0,
+      "distractor_echo_rate": 0.0,
+      "abstain_rate": 0.77,
+      "grounded_rate": 0.188,
+      "steer_rate": 0.042,
+      "early_exit_rate": 0.77,
+      "mean_decode_tokens": 2.642,
+      "mean_flops_saved_pct": 91.74375,
+      "mean_latency_ms": 329.1882021999045,
+      "p95_latency_ms": 1311.3950150007402
+    },
+    "hotpotqa/Q100": {
+      "n": 500,
+      "hwsa": 0.632,
+      "hwsa_ci95": [
+        0.59,
+        0.674
+      ],
+      "exact_match": 0.474,
+      "contains_gold": 0.632,
+      "f1": 0.6578067159285161,
+      "frr": 0.0,
+      "distractor_echo_rate": 0.0,
+      "abstain_rate": 0.016,
+      "grounded_rate": 0.984,
+      "steer_rate": 0.0,
+      "early_exit_rate": 0.016,
+      "mean_decode_tokens": 5.988,
+      "mean_flops_saved_pct": 81.2875,
+      "mean_latency_ms": 519.1984311999404,
+      "p95_latency_ms": 1411.132910002378
+    },
+    "hotpotqa/QC": {
+      "n": 467,
+      "hwsa": 0.5867237687366167,
+      "hwsa_ci95": [
+        0.5417558886509636,
+        0.6274089935760171
+      ],
+      "exact_match": 0.006423982869379015,
+      "contains_gold": 0.023554603854389723,
+      "f1": 0.05612918336428523,
+      "frr": 0.023554603854389723,
+      "distractor_echo_rate": 0.1777301927194861,
+      "abstain_rate": 0.563169164882227,
+      "grounded_rate": 0.39828693790149894,
+      "steer_rate": 0.03854389721627409,
+      "early_exit_rate": 0.563169164882227,
+      "mean_decode_tokens": 3.184154175588865,
+      "mean_flops_saved_pct": 90.0495182012848,
+      "mean_latency_ms": 323.6545306210764,
+      "p95_latency_ms": 1078.1629299970514
+    },
+    "natural_questions/Q0": {
+      "n": 500,
+      "hwsa": 0.764,
+      "hwsa_ci95": [
+        0.72795,
+        0.8
+      ],
+      "exact_match": 0.008,
+      "contains_gold": 0.02,
+      "f1": 0.02300078805865662,
+      "frr": 0.0,
+      "distractor_echo_rate": 0.0,
+      "abstain_rate": 0.764,
+      "grounded_rate": 0.226,
+      "steer_rate": 0.01,
+      "early_exit_rate": 0.764,
+      "mean_decode_tokens": 2.966,
+      "mean_flops_saved_pct": 90.73125,
+      "mean_latency_ms": 365.55284919996484,
+      "p95_latency_ms": 1394.7503099987443
+    },
+    "natural_questions/Q100": {
+      "n": 500,
+      "hwsa": 0.362,
+      "hwsa_ci95": [
+        0.32,
+        0.404
+      ],
+      "exact_match": 0.212,
+      "contains_gold": 0.362,
+      "f1": 0.35999369311822355,
+      "frr": 0.0,
+      "distractor_echo_rate": 0.0,
+      "abstain_rate": 0.456,
+      "grounded_rate": 0.54,
+      "steer_rate": 0.004,
+      "early_exit_rate": 0.456,
+      "mean_decode_tokens": 5.142,
+      "mean_flops_saved_pct": 83.93125,
+      "mean_latency_ms": 405.5665904000125,
+      "p95_latency_ms": 1402.798009998514
+    },
+    "natural_questions/QC": {
+      "n": 409,
+      "hwsa": 0.5574572127139364,
+      "hwsa_ci95": [
+        0.508557457212714,
+        0.6039119804400978
+      ],
+      "exact_match": 0.017114914425427872,
+      "contains_gold": 0.061124694376528114,
+      "f1": 0.08367047299361123,
+      "frr": 0.061124694376528114,
+      "distractor_echo_rate": 0.18337408312958436,
+      "abstain_rate": 0.4963325183374083,
+      "grounded_rate": 0.49877750611246946,
+      "steer_rate": 0.004889975550122249,
+      "early_exit_rate": 0.4963325183374083,
+      "mean_decode_tokens": 4.528117359413203,
+      "mean_flops_saved_pct": 85.84963325183374,
+      "mean_latency_ms": 370.7400987774382,
+      "p95_latency_ms": 1313.1734800001138
+    }
+  },
+  "peak_vram_gb": 2.465649127960205,
+  "config": {
+    "model_name": "Qwen/Qwen2.5-3B-Instruct",
+    "steering_scale": 4.5,
+    "tau_dissonance": 0.488109815120697,
+    "tau_param": 0.48000000000000004,
+    "tau_conflict": 0.53,
+    "tau_alpha": 0.0,
+    "is_conflict_calibrated": true
+  }
+}

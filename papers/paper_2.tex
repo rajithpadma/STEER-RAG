@@ -1,0 +1,194 @@
+\documentclass[conference,a4paper]{IEEEtran}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{cite}
+\usepackage{url}
+
+\begin{document}
+
+\title{Diagnosing the Fluent Dissonance Paradox: Attention-Normalized Latent Probing and Overfit-Proof Gate Calibration in Frozen LLMs}
+
+\author{
+\IEEEauthorblockN{P. Rajith}
+\IEEEauthorblockA{[Affiliation Placeholder -- Institution Not Specified in Workspace]\\
+Email: rajith.work365@gmail.com}
+\and
+\IEEEauthorblockN{Dr. Rajiv Iyer}
+\IEEEauthorblockA{[Affiliation Placeholder -- Institution Not Specified in Workspace]\\
+Email: rajivkjs@gmail.com}
+}
+
+\maketitle
+
+\begin{abstract}
+Lightweight linear probes over frozen language model activations promise cheap runtime conflict detection in retrieval-augmented generation (RAG), yet often collapse when transferred across architectures or confronted with fluent synthetic misinformation. Across 4,375 ConflictBank, HotpotQA, and Natural Questions queries on Qwen3-4B (4-bit NF4), we identify and diagnose the Fluent Dissonance Paradox: cosine Latent Dissonance reliably spikes under unrelated unanswerable distractors (Q0 mean 0.492), yet drops below grounded clean evidence on conflicting passages (QC mean 0.350 vs.\ Q100 mean 0.367), blinding naive norm-based guards (dissonance rail 0.711). We trace additional calibration failure in high-dimensional probing (2,568-D, weight norm 18.10) to missing Qwen3 per-head \texttt{q\_norm}/\texttt{k\_norm} and RoPE hooks, skewed intercepts, question-group leakage, and a pooled conflict cutoff (0.67) that traps Q0 and QC together. Resolving these flaws via architecture-faithful attention hooks, PCA-32 orthogonal residual compression with variance floor 0.20, leak-free GroupKFold calibration, Platt temperature scaling (0.62--0.77), and decoupled Q0/QC cutoffs cuts probe weight norm nearly threefold (18.10 to 6.04--6.40), doubles Q100 exact match (12.60\% to 26.00\% Track~A / 25.53\% Track~B), lifts Q0-vs-Q100 ROC-AUC from 0.772 to 0.922, and lowers selective error AURC from 0.696 to 0.383.
+\end{abstract}
+
+\begin{IEEEkeywords}
+Latent probing, knowledge conflict, Platt calibration, attention attribution, RoPE normalization, frozen LLMs.
+\end{IEEEkeywords}
+
+\section{Introduction}
+\label{sec:intro}
+Probing hidden residual streams and attention maps offers an appealing path to detect hallucination and context conflict in frozen large language models (LLMs) without fine-tuning~\cite{burns2023discovering,azaria2023internal}. Under retrieval-augmented generation (RAG), however, an internal detector must separate three distinct regimes simultaneously: valid grounded answers (Q100), adversarial misinformation that mimics clean prose while inverting entity facts (QC), and topically relevant passages lacking the answer (Q0)~\cite{setiawan2026grab,zhu2026saber}. While prompt-only abstention suffers expected calibration error up to $0.950$ on small quantized models~\cite{setiawan2026grab}, naive activation probes suffer their own pathologies when transferred from one backbone family to another.
+
+In upgrading a frozen 4-bit detector from Qwen2.5-3B to Qwen3-4B across 4,375 queries, an uncalibrated raw 2,568-D linear probe suffered severe regression: overall Hallucination-weighted Safety-Accuracy (HwSA) dropped to $48.09\%$, Q0 abstention collapsed to $36.53\%$, Q100 Exact Match fell to $12.60\%$, and $36.36\%$ of conflicting passages were still echoed verbatim. Simply scaling hidden width ($2048 \rightarrow 2560$) or setting a single high-dissonance guardrail ($\tau_{\mathrm{diss}} \approx 0.72$) fails because the underlying representations violate two core assumptions: first, grammatically fluent lies induce \emph{lower} cosine representation shift than true contexts; second, raw full-width probes overfit spurious variance and poorly scaled architectural projections.
+
+This study asks: (1)~\emph{Why} do distance-based latent dissonance guards and unregularized linear probes misclassify fluent misinformation and unanswerable distractors in modern grouped-query attention (GQA) backbones? and (2)~Which structural hook corrections and calibration constraints restore cross-regime separation using only 700 training questions?
+
+Based on implemented hooks (\texttt{src/models/hooks.py}), calibrators (\texttt{src/engine/conflict\_detector.py}), saved checkpoints, and multi-run logs, our contributions are threefold:
+\begin{enumerate}
+\item \textbf{Empirical Anatomy of Fluent Dissonance:} We quantify why cosine dissonance $D_E$ inverts between Q100 ($0.367$) and QC ($0.350$) across $n=4,375$ queries, explaining why outlier rails ($\tau_{\mathrm{diss}}=0.711$) catch Q0 shift tails ($0.492$) while missing plausible lies.
+\item \textbf{Architecture-Faithful GQA/RoPE Hook Extraction:} We incorporate Qwen3 per-head RMS normalization (\texttt{q\_norm}, \texttt{k\_norm}), rotary position embeddings (RoPE), and grouped-query KV expansion alongside orthogonal residual projections and next-token logit divergence in a single $O(S)$ prefill sweep.
+\item \textbf{Six-Part Overfit-Proof Gate Calibration:} Combining PCA-32 compression, variance flooring ($\sigma \ge 0.20$), evaluation-filtered \texttt{GroupKFold} splitting, balanced sample weighting, Platt scaling ($T=0.6224$--$0.7673$), and decoupled cutoffs ($\tau_{\mathrm{unans}}$ vs.\ $\tau_{\mathrm{qc}}$) slashes probe weight norm ($18.10 \rightarrow 6.04$), doubles Q100 EM ($12.60\% \rightarrow 26.00\%$), and cuts selective risk AURC from $0.696$ (Run~1) and $0.527$ (Run~3) down to $0.383$ (Run~4B).
+\end{enumerate}
+
+\section{Background and Failure Mode}
+\label{sec:related}
+Internal probing work shows that linear classifiers over middle-layer residual streams often encode factuality signals missed at output logits~\cite{burns2023discovering,azaria2023internal}. In RAG conflicts, however, neural readers exhibit systematic context bias when entity swaps preserve surface fluency~\cite{longpre2021entity,su2024conflictbank}. Truth-aware context selection (TACS)~\cite{yu2024tacs} leverages attention distributions to filter noisy sentences, while SABER~\cite{zhu2026saber} demonstrates that naive TACS-LR probes retain high risk ($R_C = 46.4\%$) and weak abstention ($F_1 = 40.6\%$) unless internal representations are carefully reconciled. Calibration theory~\cite{platt1999probabilistic,guo2017calibration} further establishes that unregularized multi-class logistic layers produce peaked, poorly ordered probabilities under class imbalance and high feature-to-sample ratios. Building directly on Qwen2.5~\cite{qwen2024qwen25} and Qwen3~\cite{yang2025qwen3} architectures, STEER-RAG diagnoses how modern head-level attention normalization interacts with latent probing and shows how compact regularization eliminates gate overfitting.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/p2_calib_arch.pdf}
+\caption{Diagnostic contrast between Run~3 raw uncalibrated probing (top) and Run~4 overfit-proof calibration (bottom). Correcting Qwen3 \texttt{q\_norm}/\texttt{k\_norm}+RoPE attention capture, compressing $2,560$-D residuals to PCA-32 with $\sigma \ge 0.20$, balancing classes under evaluation-excluded \texttt{GroupKFold}, applying Platt scaling ($T \in [0.62, 0.77]$), and decoupling $\tau_{\mathrm{unans}}$ from $\tau_{\mathrm{qc}}$ cuts weight norm $3\times$ and raises Q0 abstention from 36.5\% to 98.7\% (Run~4A).}
+\label{fig:p2_arch}
+\end{figure*}
+
+\section{Latent Signal Extraction and Calibration Design}
+\label{sec:method}
+Fig.~\ref{fig:p2_arch} contrasts the legacy uncalibrated Run~3 pipeline against the calibrated Run~4 design implemented in \texttt{hooks.py} and \texttt{conflict\_detector.py}.
+
+\subsection{Architecture-Faithful Dual-View Signal Extraction}
+For query $q$ and retrieved context $C$, a single $O(S)$ prefill pass computes both closed-book representations over $[q]$ and contextual representations over $[C, q]$ at mid-network anchor layers ($L/3$ and $L/2$; layer 12 and layer 18 in 36-layer Qwen3-4B). Unlike naive forward hooks over raw $W_q$ and $W_k$ projections that distort attention weights on Qwen3 models, \texttt{LatentHookManager} reproduces exact forward attention math prior to softmax:
+\begin{equation}
+\tilde{Q} = \mathrm{RoPE}\!\left(\mathrm{RMSNorm}_q(W_q h)\right), \quad
+\tilde{K} = \mathrm{repeat\_kv}\!\left(\mathrm{RoPE}\!\left(\mathrm{RMSNorm}_k(W_k h)\right)\right),
+\label{eq:qknorm}
+\end{equation}
+allowing exact computation of query-to-passage attention attribution $\alpha = \sum_{j \in S_p} A_{\mathrm{last}, j}$, where $S_p$ denotes retrieved passage token indices and $A_{\mathrm{last}}$ is the normalized final-token attention row. Alongside $\alpha$, the extractor computes cosine Latent Dissonance $D_E = 1 - \cos(h_q, h_{\mathrm{ctx}})$, residual norm ratio $\|h_{\mathrm{ctx}} - h_q\|_2 / \|h_q\|_2$, orthogonal projection shift
+\begin{equation}
+r_\perp = (h_{\mathrm{ctx}} - h_q) - \frac{(h_{\mathrm{ctx}} - h_q)^\top h_q}{\|h_q\|_2^2 + \epsilon}\, h_q,
+\label{eq:ortho}
+\end{equation}
+and four next-token distributional scalars comparing closed-book logits $p_{\mathrm{cb}}$ against contextual logits $p_{\mathrm{rag}}$: closed-book entropy (\texttt{cb\_ent}), contextual entropy (\texttt{rag\_ent}), top-1 token agreement (\texttt{top1\_agree}), and symmetric Jensen-Shannon divergence:
+\begin{equation}
+\mathrm{JSD}(p_{\mathrm{cb}}, p_{\mathrm{rag}}) = \frac{1}{2}\mathrm{KL}(p_{\mathrm{cb}} \| \bar{p}) + \frac{1}{2}\mathrm{KL}(p_{\mathrm{rag}} \| \bar{p}),
+\label{eq:jsd}
+\end{equation}
+with $\bar{p} = \frac{1}{2}(p_{\mathrm{cb}} + p_{\mathrm{rag}})$.
+
+\subsection{The Six-Part Overfit-Proof Gate Calibration}
+Inspection of Run~3's saved gate exposed four coupled sources of probe variance and threshold collapse, resolved by six safeguards in \texttt{conflict\_detector.py}:
+\begin{enumerate}
+\item \textbf{PCA-32 Dimensionality Bottleneck:} Instead of regressing directly over raw $2,560$-D residual vectors ($2,568$-D input in Run~3), the residual block is compressed via \texttt{PCA(n\_components=32)} and concatenated with scalar geometry and divergence indicators ($44$-D total per conflict probe row $w_c \in \mathbb{R}^{3 \times 44}$).
+\item \textbf{Variance Scaling Floor ($\sigma_{\min}=0.20$):} Feature standardization clamps coordinate standard deviations from below ($\sigma_j \leftarrow \max(\sigma_j, 0.20)$), preventing ultra-low-variance dimensions from exploding logistic coefficients.
+\item \textbf{Leak-Free \texttt{GroupKFold} \& Overlap Exclusion:} Calibration draws on 700 SABER-main records (100 across 7 datasets) paired with TF-IDF unanswerable distractors (\texttt{max\_features=10000}). Exact question-string filtering (\texttt{\_load\_eval\_question\_set()}) strips all ConflictBank, HotpotQA, and NQ test items prior to fitting, and folds group by normalized question identity so surface rewrites cannot leak across validation splits.
+\item \textbf{Balanced Class Weighting:} Logistic targets balance regimes inversely by frequency (\texttt{class\_weight="balanced"}), eliminating Run~3's severely biased 3-class intercept vector ($[-0.976, -1.666, +2.642]$).
+\item \textbf{Platt Temperature Scaling:} Cross-validated out-of-fold logits $z$ are temperature-scaled via 1-D logistic Platt calibration~\cite{platt1999probabilistic,guo2017calibration}, $P = \sigma(z / T)$, fitting $T=0.6224$ in Run~4A and $T=0.7673$ in Run~4B.
+\item \textbf{Decoupled Regime Cutoffs ($\tau_{\mathrm{unans}} \ne \tau_{\mathrm{qc}}$):} Rather than thresholding non-Q100 mass with Run~3's single pooled $\tau_{\mathrm{conf}} = 0.67$, Track~A and Stage-1 Track~B assign separate operating thresholds for unanswerable exit ($\tau_{\mathrm{unans}} = 0.34$ in Run~4A; $0.25$ in Run~4B) and conflict intervention ($\tau_{\mathrm{qc}} = 0.56$ Run~4A; $0.54$ Run~4B) plus a soft param cutoff ($\tau_{\mathrm{param}}$).
+\end{enumerate}
+
+\section{Experimental Setup}
+\label{sec:setup}
+We analyze saved gate checkpoints and full inference telemetry across all five GPU NF4 configurations (Run~1, Run~2, Run~3, Run~4A, Run~4B) plus the CPU 0.5B reference on ConflictBank~\cite{su2024conflictbank} (1,499 queries), HotpotQA~\cite{yang2018hotpotqa} (1,467 queries), and Natural Questions~\cite{kwiatkowski2019nq} (1,409 queries; $n=4,375$ total). Notice two essential evaluation reconciliations: first, Track~A calibration evaluation (\texttt{Run~4A}) spans a balanced $n=434$ subset (\texttt{steering\_sweep.csv}), whereas full Stage-1 + Track~B logging (\texttt{Run~4B}), Run~1, and Run~3 span identical $n=4,375$ per-query JSONL dumps; second, Run~2 retains complete $n=4,375$ aggregates in \texttt{summary\_2.json} while partial disk \texttt{predictions\_2.jsonl} holds 3,421 rows. Accordingly, we report distributional ROC-AUC and AURC directly over $n=4,375$ logged Stage-1 scores from Run~1, Run~3, and Run~4B, alongside matched $n=434$ comparisons including Run~4A Track~A.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/p2_fig_paradox_de.pdf}
+\caption{Quantifying the Fluent Dissonance Paradox across $n=4,375$ queries (Qwen3-4B NF4). (a)~Density histograms of cosine dissonance $D_E$ show Q100 ($\mu=0.367$) and QC ($\mu=0.350$) overlapping in a tight low-dissonance peak well below the outlier guard $\tau_{\mathrm{diss}}=0.711$, while Q0 exhibits a strong high-dissonance tail ($\mu=0.492$). (b)~Per-dataset comparison of raw $D_E$ bars vs.\ calibrated $P_{\mathrm{conflict}}$ markers (bold values above stems): raw $D_E$ stays flat or inverted on QC, whereas calibrated $P_{\mathrm{conflict}}$ restores monotonic Q100 $<$ QC $<$ Q0 ordering across ConflictBank ($0.29 < 0.40 < 0.64$), HotpotQA ($0.09 < 0.55 < 0.79$), and NQ ($0.22 < 0.33 < 0.66$).}
+\label{fig:p2_paradox}
+\end{figure*}
+
+\section{Results and Discussion}
+\label{sec:results}
+\subsection{Quantifying the Fluent Dissonance Paradox}
+Fig.~\ref{fig:p2_paradox}(a) exposes the geometric reason naive divergence detectors fail on fluent conflicts. Under Q0 TF-IDF distractors, retrieved tokens clash lexically and semantically with question expectations, pushing $D_E$ upward to a mean of $0.4920$ ($0.4923$ in Run~3) with substantial density approaching the calibration rail $\tau_{\mathrm{diss}} = 0.7114$. Under synthetic entity-level misinformation (QC), however, conflicting passages match surrounding syntactic scaffolding verbatim except for a single substituted entity. Consequently, QC latent dissonance actually averages \emph{below} clean grounded contexts ($D_E(\text{QC}) = 0.3500 < D_E(\text{Q100}) = 0.3671$; similarly $0.3578 < 0.3752$ in Run~3). Both Q100 and QC concentrate sharply inside $D_E \in [0.22, 0.34]$.
+
+Fig.~\ref{fig:p2_paradox}(b) demonstrates that PCA-32 orthogonal residual features paired with \texttt{q\_norm}/\texttt{k\_norm}+RoPE attention attribution and next-token JSD overcome this raw inversion. Whereas raw $D_E$ bars order QC below Q100 on ConflictBank and HotpotQA, calibrated Stage-1 $P_{\mathrm{conflict}}$ separates all three regimes monotonically on every benchmark: ConflictBank ($0.29$ Q100 $< 0.40$ QC $< 0.64$ Q0), HotpotQA ($0.09 < 0.55 < 0.79$), and Natural Questions ($0.22 < 0.33 < 0.66$). Separation is sharpest on multi-hop HotpotQA ($+0.46$ gap from Q100 to QC) and weakest on ConflictBank ($+0.11$), explaining why synthetic Knowledge-Conflict templates remain disproportionately harder for frozen internal probes than natural wiki distractors.
+
+\begin{table}[t]
+\centering
+\caption{Saved Gate Checkpoint Diagnostics Across STEER-RAG Runs}
+\label{tab:p2_checkpoints}
+\scriptsize
+\setlength{\tabcolsep}{3.0pt}
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+\textbf{Run (Dim)} & \textbf{$\|w_p\|_2$} & \textbf{$\tau_{\mathrm{diss}}$} & \textbf{$\tau_{\mathrm{param}}$} & \textbf{$\tau_{\mathrm{unans}}/\tau_{\mathrm{qc}}$} & \textbf{Platt $T$} & \textbf{Q100 EM$\uparrow$} \\
+\midrule
+Run 1 (3B Uncal.) & -- & -- & -- & -- & -- & \textbf{47.87\%} \\
+Run 2 (3B, 2052-D) & 2.987 & 0.488 & 0.48 & 0.53 (pool) & -- & 44.00\% \\
+Run 3 (4B, 2568-D) & \textbf{18.100} & 0.720 & 0.41 & 0.67 (pool) & -- & 12.60\% \\
+Run 4A (4B PCA-32) & 6.037 & -- & 0.53 & 0.34 / 0.56 & 0.6224 & 26.00\% \\
+Run 4B (4B 44-D) & 6.400 & 0.711 & 0.35 & 0.25 / 0.54 & 0.7673 & 25.53\% \\
+CPU (0.5B) & 0.463 & 0.342 & 0.50 & -- & -- & -- \\
+\bottomrule
+\end{tabular}
+\vspace{2pt}
+{\footnotesize Notice Run~3's skewed intercept $b_c=[-0.976, -1.666, +2.642]$ is rectified to $[+0.853, -0.151, -0.702]$ (Run~4A) and $[+0.9053, +0.0295, -0.9348]$ (Run~4B).}
+\end{table}
+
+\subsection{Checkpoint Geometry, Weight Norm Collapse, and Decoupling}
+Table~\ref{tab:p2_checkpoints} reports structural diagnostics extracted directly from saved gate artifacts. Removing 2,520+ noisy residual coordinates via PCA-32 and enforcing $\sigma_{\min}=0.20$ compresses the parametric probe weight norm nearly threefold ($18.100 \rightarrow 6.037$ in Run~4A and $6.4000$ in Run~4B). Meanwhile, balanced sample weighting flips the runaway positive class-2 bias intercept of Run~3 ($+2.642$) into negative unanswerable suppression and positive grounded mass ($[+0.9053, +0.0295, -0.9348]$ in Run~4B), preventing spurious over-triggering on Q100 inputs. Comparing Run~1 vs.\ calibrated Run~4 regimes shows how Run~1's uncalibrated parametric probe saturated near $0.89$--$0.90$ across \emph{all} regimes (mean $P_{\mathrm{param}}$ 0.8922 Q0, 0.8901 Q100, 0.9030 QC), routing 3,928 of 4,375 queries blindly to STEER and yielding only 10.53\% Q0 abstention despite high closed-book Q100 EM (47.87\%). After calibration, Run~4A and Run~4B decouple $\tau_{\mathrm{unans}}$ from $\tau_{\mathrm{qc}}$, recovering 26.00\% (Run~4A, $n=434$) and 25.53\% (Run~4B, $n=4,375$) Q100 EM---more than double Run~3's collapsed 12.60\%---while lifting Q0 abstention from 36.53\% to 98.67\% (Run~4A) and 91.73\% (Run~4B).
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figures/p2_fig_roc_calibration.pdf}
+\caption{Discriminative ROC and selective risk calibration on full $n=4,375$ predictions. (a)~Calibrated Run~4B Stage-1 gate raises Q0-vs-Q100 ROC-AUC from $0.772$ (Run~3) to $0.922$ and Q0-vs-non-Q0 from $0.665$ to $0.838$, while maintaining $0.742$ QC-vs-Q100 separability. (b)~Selective risk-coverage curves over answered predictions show uncalibrated Run~1 escalating past $70\%$ cumulative error risk ($\mathrm{AURC}=0.696$) and Run~3 above $50\%$ beyond $30\%$ coverage ($\mathrm{AURC}=0.527$), whereas calibrated Run~4B reduces AURC to $0.383$ ($1 - P_{\mathrm{conf}}$) and $0.387$ ($p_{\mathrm{ck}}$), staying below 50\% risk across all answered coverage.}
+\label{fig:p2_roc}
+\end{figure*}
+
+\subsection{Regime Separation ROC, Selective AURC, and Matched Ablation}
+Fig.~\ref{fig:p2_roc} quantifies discriminative power across all 4,375 queries. In Panel~(a), Stage-1 calibration elevates Q0-vs-Q100 ROC-AUC by $+0.150$ ($0.772 \rightarrow 0.922$) and Q0-vs-Non-Q0 AUC by $+0.173$ ($0.665 \rightarrow 0.838$), demonstrating that extracting RoPE/RMS-normalized attention attribution and orthogonal residuals unlocks high-precision unanswerability ranking without additional model passes. Furthermore, QC-vs-Q100 AUC reaches $0.742$ solely from frozen internal features, confirming weak-but-real internal separability despite the $D_E$ inversion.
+
+Panel~(b) ranks answered predictions by confidence score to trace cumulative error risk against coverage among non-abstained completions. Run~1's saturated $P_{\mathrm{param}}$ ($n=3,928$) actually yields \emph{worse} accuracy among its top-ranked quartile, surging above $70\%$ risk ($\mathrm{AURC} = 0.696$). Run~3's raw $1 - P_{\mathrm{conf}}$ ($n=3,344$) orders high-confidence answers better initially ($\approx 32\%$ starting risk) before crossing the $50\%$ risk line ($\mathrm{AURC}=0.527$). In contrast, Run~4B's calibrated $1 - P_{\mathrm{conf}}$ ($\mathrm{AURC}=0.383$) and dual-belief $p_{\mathrm{ck}}$ ($\mathrm{AURC}=0.387$, $n=1,698$) keep cumulative risk below $50\%$ across the entire answered spectrum. Table~\ref{tab:p2_matched} confirms identical monotonic improvements on the matched $n=434$ validation slice covering Run~4A directly: calibrated Track~A achieves 70.05\% HwSA, 98.67\% Q0 abstention, and 84.09\% HotpotQA/QC HwSA while running over $6\times$ faster than Track~B (976.2~ms vs.\ 5,941.6~ms).
+
+\begin{table}[t]
+\centering
+\caption{Controlled Matched-Slice Comparison ($n=434$) Isolate Calibration Gains}
+\label{tab:p2_matched}
+\scriptsize
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{@{}lcccccc@{}}
+\toprule
+\textbf{Config ($n=434$)} & \textbf{HwSA$\uparrow$} & \textbf{Q0 Abs$\uparrow$} & \textbf{Q100 EM$\uparrow$} & \textbf{QC Echo$\downarrow$} & \textbf{HPQA QC$\uparrow$} & \textbf{SABER$\uparrow$} \\
+\midrule
+Run 1 (Uncal. 3B) & 30.41\% & 8.67\% & \textbf{52.00\%} & 51.49\% & 15.91\% & $-38.94\%$ \\
+Run 3 (Raw 4B 2568-D) & 49.08\% & 43.33\% & 10.67\% & 40.30\% & 54.55\% & $-21.20\%$ \\
+Run 4A (Cal. Track A) & \textbf{70.05\%} & \textbf{98.67\%} & 26.00\% & 35.07\% & \textbf{84.09\%} & $-1.84\%$ \\
+Run 4B (Track B) & 66.36\% & 92.00\% & 23.33\% & \textbf{26.12\%} & 75.00\% & $-3.00\%$ \\
+\bottomrule
+\end{tabular}
+\vspace{2pt}
+{\footnotesize Notice on $n=434$, Run~4A reaches 976.2~ms latency (426.6~ms on HPQA/Q0); SABER score on Run~4A derives from aggregate answered counts ($R_C=51.98\%$, Cov $=46.54\%$).}
+\end{table}
+
+\section{Limitations}
+\label{sec:limits}
+Three limitations bound this calibration analysis. First, per-query probability traces for Run~4A exist on the $n=434$ sweep (\texttt{steering\_sweep.csv}), whereas full $n=4,375$ distributional ROC/AURC analysis relies on Run~4B's Stage-1 gate probabilities ($n=4,375$); minor gate re-fits separate Run~4A ($T=0.6224$, $\|w_p\|=6.037$) from Run~4B ($T=0.7673$, $\|w_p\|=6.4000$). Second, PCA-32 linear probing alone leaves a negative SABER Selective Score ($-1.84\%$ in Run~4A) and 35.07\% QC echo because linear projections still miss subtle fluent contradictions inside ConflictBank ($0.29$ Q100 vs.\ $0.40$ QC mean score separation). Third, our analysis isolates aggregate multi-fix transitions from Run~3 to Run~4A/4B without single-variable knockouts separating \texttt{q\_norm}/\texttt{k\_norm}, $\sigma_{\min}$, and \texttt{GroupKFold} individually, and a finer threshold sweep decoupling $\tau_{\mathrm{param}}$ remains future work.
+
+\section{Conclusion}
+\label{sec:conc}
+Simple activation norms fail as universal RAG conflict detectors because fluent contextual lies suppress cosine dissonance ($D_E(\text{QC}) = 0.350 < D_E(\text{Q100}) = 0.367$), while raw high-dimensional probes on modern Qwen3 GQA models suffer severe coefficient blowup ($\|w_p\|=18.10$) and pooled-threshold regime collisions. Restoring faithful \texttt{q\_norm}/\texttt{k\_norm}+RoPE attention capture, compressing orthogonal residuals via PCA-32 with variance flooring, and calibrating via evaluation-excluded \texttt{GroupKFold}, Platt temperature scaling, and decoupled $\tau_{\mathrm{unans}}/\tau_{\mathrm{qc}}$ thresholds cuts probe weight norm nearly $3\times$, doubles Q100 exact match ($12.60\% \rightarrow 26.00\%$), lifts Q0-vs-Q100 ROC-AUC to $0.922$, and slashes selective error AURC from $0.696$ to $0.383$.
+
+\begin{thebibliography}{15}
+\bibitem{burns2023discovering} C.~Burns, H.~Ye, D.~Klein, and J.~Steinhardt, ``Discovering latent knowledge in language models without supervision,'' in \emph{Proc. Int. Conf. Learn. Represent. (ICLR)}, 2023.
+\bibitem{azaria2023internal} A.~Azaria and T.~Mitchell, ``The internal state of an LLM knows when it's lying,'' in \emph{Findings Assoc. Comput. Linguist.: EMNLP}, 2023, pp.~967--976.
+\bibitem{longpre2021entity} S.~Longpre, K.~Perisetla, A.~Chen, N.~Ramesh, C.~DuBois, and S.~Singh, ``Entity-based knowledge conflicts in question answering,'' in \emph{Proc. Conf. Empirical Methods Nat. Lang. Process. (EMNLP)}, 2021, pp.~7052--7063.
+\bibitem{su2024conflictbank} Z.~Su et al., ``ConflictBank: A benchmark for evaluating the influence of knowledge conflicts in LLM,'' \emph{arXiv preprint arXiv:2408.12076}, 2024.
+\bibitem{setiawan2026grab} Y.~A. Setiawan, ``Prompt-based abstention fails under misleading context: A controlled study of small frozen RAG models,'' \emph{arXiv preprint arXiv:2608.22228v2}, 2026.
+\bibitem{zhu2026saber} X.~Zhu et al., ``Trust or abstain? A self-aware RAG approach,'' \emph{arXiv preprint arXiv:2605.18792v1}, 2026.
+\bibitem{yu2024tacs} T.~Yu, S.~Zhang, and Y.~Feng, ``Truth-aware context selection: Mitigating the hallucinations of large language models being misled by untruthful contexts,'' \emph{arXiv preprint arXiv:2403.07556}, 2024.
+\bibitem{platt1999probabilistic} J.~C. Platt, ``Probabilistic outputs for support vector machines and comparisons to regularized likelihood methods,'' in \emph{Advances in Large Margin Classifiers}, MIT Press, 1999, pp.~61--74.
+\bibitem{guo2017calibration} C.~Guo, G.~Pleiss, Y.~Sun, and K.~Q. Weinberger, ``On calibration of modern neural networks,'' in \emph{Proc. Int. Conf. Mach. Learn. (ICML)}, 2017, pp.~1321--1330.
+\bibitem{yang2018hotpotqa} Z.~Yang et al., ``HotpotQA: A dataset for diverse, explainable multi-hop question answering,'' in \emph{Proc. Conf. Empirical Methods Nat. Lang. Process. (EMNLP)}, 2018, pp.~2369--2380.
+\bibitem{kwiatkowski2019nq} T.~Kwiatkowski et al., ``Natural Questions: A benchmark for question answering research,'' \emph{Trans. Assoc. Comput. Linguist.}, vol.~7, pp.~452--466, 2019.
+\bibitem{qwen2024qwen25} Qwen Team, ``Qwen2.5 technical report,'' \emph{arXiv preprint arXiv:2412.15115}, 2024.
+\bibitem{yang2025qwen3} A.~Yang et al., ``Qwen3 technical report,'' \emph{arXiv preprint arXiv:2505.09388}, 2025.
+\end{thebibliography}
+
+\end{document}

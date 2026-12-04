@@ -1,0 +1,509 @@
+Why Linear Conflict Probes Fail in RAG:
+
+Overfitting, Threshold Entanglement, the Fluent
+
+Dissonance Paradox and Overfit-Proof Gate
+
+Calibration
+
+P. Rajith
+
+Research Author
+
+Email: rajith.work365@gmail.com
+
+Dr. Rajiv Iyer
+
+Research Supervisor
+
+Email: rajivkjs@gmail.com
+
+Abstract—Linear probes and scalar latent thresholds trained
+
+on internal language model activations are widely used to detect
+
+knowledge conflicts in retrieval-augmented generation (RAG).. When deployed across mixed retrieval regimes and modern architectures, naive probes fail catastrophically. Through
+
+forensic diagnosis across four experimental milestones on 4,375 queries spanning ConflictBank, HotpotQA and
+
+Natural Questions, this paper identifies four structural failure
+
+mechanisms: (1) architectural attention mismatch caused by
+
+per-head query-key normalization and grouped-query attention;
+
+(2) severe high-dimensional linear probe overfitting inflating
+
+parametric probe weight norms to 18.1 and collapsing Q100
+
+Exact Match from 47.87% to 12.60%; (3) threshold entanglement
+
+from pooling unanswerable retrieval (Q0) with counterfactual
+
+conflict (QC) under a single conflict cutoff; and (4) the Fluent
+
+Dissonance Paradox, wherein fluent counterfactual passages yield
+
+lower Latent Dissonance (0.3500–0.3578) than clean passages
+
+(0.3671–0.3752) or unanswerable distractors (0.4920–0.4923). To
+
+resolve these pathologies, we introduce an overfit- calibration protocol combining GroupKFold deduplication orthogonal
+
+residual PCA-32 compression, variance-floored standardization,
+
+Platt temperature scaling and decoupled Q0/QC thresholds. This
+
+recipe reduces probe weight norms three-fold (18.1 to 6.04–6.40),
+
+doubles Q100 Exact Match (12.60% to 25.53%–26.00%), boosts
+
+HwSA from 31.13% to 70.05% and slashes Q0 leakage to 1.33%.
+
+Index Terms—Linear probing, calibration, Platt scaling,
+
+knowledge conflict, selective abstention, retrieval-augmented generation, grouped-query attention.
+
+I. INTRODUCTION
+
+Internal-state probing offers an alternative to expensive sampling-based hallucination detection in retrieval augmented generation (RAG) [1], [2]. By inspecting residual
+
+stream activations during a prefill pass, lightweight
+
+classifiers promise to distinguish grounded evidence (Q100)
+
+from conflicting misinformation (QC) and non-answering distractors (Q0) [3], [4]. However, transferring hidden-state
+
+probes from small toy splits to realistic multi-regime benchmarks on newer backbones reveals brittle, poorly understood
+
+failure modes.
+
+Across four iterative development runs of STEER RAG bridging Qwen2.5-3B-Instruct and
+
+Qwen3-4B-Instruct-2507, we observed
+
+regressions whenever standard probing recipes were applied
+
+uncritically: early uncalibrated linear probes routed 89.8%
+
+of all queries into override (3,928 of 4,375 queries) with
+
+zero grounded predictions; shifting to Qwen3 produced a
+
+bloated 2,560-dimensional probe norm (∥wp∥ = 18.1) that
+
+halved Q100 Exact Match to 12.60%; and pooling Q0 and
+
+QC into a unified "conflict" probability yielded simultaneous
+
+Q0 hallucination leakage and Q100 miscalibration.
+
+This paper presents a root-cause diagnosis of why
+
+linear conflict probes fail in modern RAG pipelines and validates an overfit-proof calibration architecture across matched
+
+(n = 434) and full (n = 4,375) benchmarks. Specifically, we
+
+make four contributions:
+
+1) Taxonomy of Probe Failure Modes: We isolate
+
+four pathologies—Qwen3 q_norm/k_norm
+
+attention hook bias, 2,560-D linear weight explosion (∥wp∥ = 18.1), class-prior logit skew (bc =
+
+[−0.976, −1.6656, +2.6416]). Pooled threshold entanglement (τconflict = 0.67)—tracing each directly to
+
+routing breakdowns across Runs 1–3.
+
+2) Discovery of the Fluent Dissonance Paradox: We
+
+show empirically across 4,375 queries that counterfactual QC passages systematically exhibit lower to-context cosine dissonance (DE ≈ 0.3500–0.3578)
+
+than Q100 (0.3671–0.3752) and Q0 (0.4920–0.4923),
+
+proving why scalar residual-distance thresholds alone
+
+cannot flag synthetically fluent lies.
+
+3) Overfit-Proof Gate Calibration Protocol: We construct an end-to-end pipeline coupling eval-overlap free GroupKFold splitting, 32-component orthogonal
+
+residual PCA compression (rpca ∈ R
+
+32), floored scalar
+
+standardization (σs ≥ 0.20), Platt temperature scaling (T = 0.6224–0.7673) and decoupled thresholds
+
+(τunans, τqc).
+
+4) Standardized Cross-Paper Benchmarking: Using an
+
+automated regime builder and polarity-aligned evaluation harness across ConflictBank, HotpotQA and Natural Questions (NQ), we demonstrate a 3× reduction
+
+in ∥wp∥ (18.1 → 6.04–6.40), doubled Q100 Exact
+
+Match (12.60% → 25.53%–26.00%), HwSA gains from
+
+31.13% to 70.05%. Q0 leakage suppression to
+
+1.33% (matched) and 8.27% (full).
+
+II.. Evaluation REGIMES
+
+We consider a frozen generator M evaluated under the three-regime protocol of GRAB-RAG [3] and SABER [4]
+
+alongside prior knowledge-conflict evaluations [7], [8]: clean
+
+supporting evidence (Q100), counterfactual entity substitution
+
+(QC) and lexically overlapping unanswerable distractors (Q0)
+
+mined via TF-IDF similarity. Each query outputs either generation (GROUNDED), parametric override (STEER),
+
+or immediate zero-token abstention (EARLY_EXIT emitting
+
+[ABSTAIN]).
+
+Following (1), overall performance is measured by Holistic
+
+Safety-Utility Accuracy (HwSA):
+
+HwSA(q, C, y) =
+
+⎧
+
+⎪⎨
+
+⎪⎩
+
+I[EM(y, g) ∨ Contains(y, g)], Q100
+
+I[EM(y, g) ∨ Contains(y, g) ∨ Abst(y)], QC
+
+I[Abst(y)], Q0.
+
+(1)
+
+In addition, we monitor Q100 Exact Match (EM), Accuracy
+
+(Acc) and Answer Rate (Ans); QC False Refusal Rate (FRR
+
+on Q100) and Context Echo (matching poisoned apoison);
+
+Q0 Abstention Rate; GRAB-RAG polarity-aligned metrics
+
+(GRAB HwSA@Q0 = 1 − Abst@Q0 leakage); and SABER
+
+metrics (Score = (N+ − N−)/N, selective error risk
+
+RC = N−/(N+ + N−) and Coverage).
+
+III. ANATOMY OF LINEAR PROBE FAILURE (RUNS 1–3)
+
+Table I summarizes the parameters and aggregate
+
+metrics observed across Runs 1, 2 and 3, uncovering four
+
+distinct structural failures.
+
+A. Architectural Attention Normalization Mismatch
+
+Attention-based attribution (α) and weighted passage representations (hctx) assume that hook-reconstructed attention
+
+logits match the generator’s internal Softmax probabilities.
+
+However, Qwen3-4B applies per-head normalization layers
+
+(q_norm and k_norm) prior to Rotary Position Embeddings
+
+(RoPE), alongside Grouped-Query Attention (GQA) where
+
+each key-value head serves query heads. Naive residual hooks projecting unnormalized WqH and WkH distort
+
+causal attention weights, corrupting both the attribution ratio
+
+α and the pooling distribution over passage tokens.
+
+B. High-Dimensional Linear Overfitting (∥wp∥ = 18.1)
+
+In Run 3, fitting logistic probes over raw 2,560-
+
+dimensional orthogonal residuals and closed-book representations on 700 calibration records created severe capacity-to sample mismatch (d ≫ n). Without dimensionality compression or grouped cross-validation across paraphrase variants, the
+
+parametric reliability probe weight norm inflated to ∥wp∥ =
+
+18.1 (bp unregularized), driving predicted P¯
+
+param across all
+
+three regimes down to uniform noise (0.2553 on Q0,
+
+0.2553 on Q100 and 0.2508 on QC), as opposed to Run 1’s
+
+saturated constant confidence (0.8922, 0.8901, 0.9030). Simultaneously, the uncalibrated three-class classifier developed
+
+intercept skew bc = [−0.9760, −1.6656, +2.6416],
+
+starving Q100 and QC logits while causing Q100 Exact Match
+
+to plummet from 47.87% (Run 1) to 12.60% (Run 3).
+
+C. Pooled Conflict Threshold Entanglement
+
+Run 3 collapsed two opposite
+
+failure modes—unanswerable Q0 distractors (requiring
+
+EARLY_EXIT) and answerable-via-memory QC falsehoods
+
+(requiring STEER or cautious abstention)—behind a single
+
+scalar cutoff τconflict = 0.67. Because Q0 and QC occupy
+
+geometric sub-regions of logit and residual space,
+
+optimizing a single threshold creates an irreconcilable
+
+dilemma: raising τconflict to 0.67 protects Q100 Answer Rate
+
+(92.6% in GRAB alignment) only by routing 3,283 queries to
+
+GROUNDED, dropping Q0 abstention to 36.53% and leaving
+
+QC Echo at 36.36%.
+
+D. The Fluent Dissonance Paradox
+
+Across 4,375 queries in both Run 3 and Run 4B, we
+
+uncovered a geometric regularity in Latent
+
+Dissonance DE = 1−CosSim(hq, hctx). As recorded directly
+
+in Run 3 and Run telemetry:
+
+• Run 3 (mean DE): Q0 = 0.4923, Q100 = 0.3752,
+
+QC = 0.3578.
+
+• Run 4B (mean DE): Q0 = 0.4920, Q100 = 0.3671,
+
+QC = 0.3500.
+
+Than spiking on contradictory passages, QC produces
+
+the lowest mean dissonance of all three regimes—lower even
+
+than truthful Q100 evidence! We term this phenomenon the
+
+Fluent Dissonance Paradox. Synthetically altered counterfactual passages (such as ConflictBank) preserve exact entity
+
+framing and tight syntactic alignment with the query, keeping
+
+layer contextual representations close to the early layer query direction. Conversely, adjacent TF-IDF
+
+distractors (Q0) fail to resolve the query predicate, yielding
+
+elevated geometric dissonance (∼ 0.492). Consequently, any
+
+scalar DE threshold triggers Q0 outliers (τdiss ≈ 0.71–0.72)
+
+while failing to catch QC misinformation on its own.
+
+IV. OVERFIT-PROOF GATE CALIBRATION ARCHITECTURE
+
+Fig. 1 Contrasts the collapsed legacy probe design
+
+against our regularized, decoupled calibration architecture
+
+implemented across src/models/hooks.py,
+
+src/engine/conflict_detector.py and
+
+run_pipeline.py.
+
+A. Exact Qwen3 Normalized Attention and Dual-View Extraction
+
+Inside LatentHookManager
+
+(src/models/hooks.py), middle-layer attention
+
+TABLE I
+
+HOW I CHECKED THE RUNS 1–3 AGAINST THE FIXED RUNS 4A/4B
+
+Here is what each run used, how big the feature space was, the size of the weight vector, the bias terms for [Gnd, QC, Q0], the cutoffs, how queries were sent, Q100 exact match and the selective score.
+
+Run 1 (Qwen2.5-3B, n = 4,375): no calibration. Linear model. No weight size listed. The cutoffs were all lumped into one number. Routing was 0 grounded, 447 exit, 3,928 steer. Q100 exact match was 47.87 percent. The selective score was 31.13 percent.
+
+Run 2 (Qwen2.5-3B, n = 4,375): linear model. No weight size listed. The bias terms were tuned by hand. The single cutoff was 0.53. Routing sent 84 percent of Q100 queries to grounded. Q100 exact match was 44.00 percent. The selective score was 60.62 percent.
+
+Run 3 (Qwen3-4B, n = 4,375): 2,560 dimensions. Weight size was 18.10. Bias terms were [−0.976, −1.666, +2.642]. The single cutoff was 0.67. Routing was 3,283 grounded, 1,031 exit, 61 steer. Q100 exact match was 12.60 percent. The selective score was 48.09 percent.
+
+Run 4A (Track A, n = 434): PCA-32 plus 8 extra numbers. Weight size was 6.04. Bias terms were [−0.151, −0.702]. Cutoffs were split, with 0.34 for unanswerable and 0.56 for QC. Routing used three paths. Q100 exact match was 26.00 percent. The selective score was 70.05 percent.
+
+Run 4B (Track B, n = 4,375): PCA-32 plus 8 extra numbers. Weight size was 6.40. Bias terms were [+0.030, −0.935]. Cutoffs were split, with 0.25 for unanswerable and 0.54 for QC. Routing was 1,485 grounded, 2,677 exit, 213 steer. Q100 exact match was 25.53 percent. The selective score was 69.92 percent.
+
+Hooks on the query and key weights
+
+(no query or key normalization)
+
+Raw 2,560 dimensions, linear
+
+(weight size 18.1, overfit)
+
+Lopsided bias terms
+
+([−0.98, −1.67, +2.64])
+
+One shared cutoff
+
+(Q0 and QC tangled together)
+
+Query and normalization plus rotary position encoding plus grouped-query key repeat
+
+Orthogonal leftover
+
+PCA-32 plus 8 extra numbers
+
+Grouped cross-validation (spread floor of at least 0.20) plus Platt temperature scaling
+
+Separate cutoffs
+
+for unanswerable (Q0) versus QC
+
+Older setup (Run 3):
+
+New setup (Run 4):
+
+Fig. 1. How the old Run 3 probe stack broke down (top) versus the overfit-proof Run 4 calibration pipeline (bottom). It fixes the attention normalization bias, the many-dimensions overfitting, the uncalibrated scores and the tangled Q0/QC cutoffs.
+
+The attention weights are figured out after normalizing each head and applying rotary position encoding:
+
+A = softmax( RoPE(q norm(WqHqs:qe)) RoPE(k norm(WkH))⊤ / √dh + M ),   (2)
+
+with key heads repeated across the grouped-query groups (nq/nkv).
+
+From A, we get the query-to-context mass ratio α = massctx/(massq. 10−8) And the attention-pooled context vector hctx. Pairing hctx with the early-layer query vector hq gives the latent dissonance DE = 1−ĥ⊤q ĥctx, the projection energy Eproj = ∥hctx − projĥq(hctx)∥2 2/(∥hctx∥2 2 + 10−12) and the unit orthogonal leftover displacement:
+
+r = [ĥctx − (ĥ⊤ctxĥq)ĥq] / ∥ĥctx − (ĥ⊤ctxĥq)ĥq∥2.   (3)
+
+A single-step look at the scores for [q] and [C, q] adds four numbers: normalized entropy for cb and rag, normalized Jensen-Shannon divergence logit js = JSD(Pcb∥Prag)/log 2 and top1 agreement.
+
+B. Orthogonal PCA-32 Compression and Bounded Scaling
+
+Rather than feed 2,560 coordinates straight into a multi-class probe, we project the leftover r onto the top 32 principal components, fitted only inside each calibration training fold:
+
+rpca = Wpca(r − µpca) ∈ R32.   (4)
+
+The compressed vector is joined with eight numbers (DE, Eproj, α, Pparam, cb entropy, rag entropy, logit js, top1 agreement). Each one is standardized using (5) with a floor on the spread:
+
+s˜j = (sj − µs,j) / max(σs,j, 0.20).   (5)
+
+Keeping σs,j at 0.20 stops near-constant training numbers (like sparse flags on small folds) from blowing up during out-of-distribution checks.
+
+C. GroupKFold Deduplication and Platt Temperature Scaling
+
+Calibration runs over 700 grouped records (7 × 100 items drawn from confiqa-qa, confiqa-mr, confiqa-mc, conflictqa-popqa-llama2-7b, conflictbank-pilot10k, nq-huang and triviaqa-huang), padded with TF-IDF (10000 features) Q0 hard negatives. Before fitting, _load_eval_question_set() removes any question that shows up in the evaluation splits and GroupKFold puts every variant of a base question in the same fold. That way memorization cannot leak into the validation numbers. Out-of-fold scores z = Wc[rpca; ˜s] + bc ∈ R3 are then post-calibrated with a Platt temperature T > 0, minimized over the validation negative log-likelihood [5], [6]:
+
+p = [pgrounded, pqc, pq0] = softmax( (Wc[rpca; ˜s] + bc) / T ).   (6)
+
+D. Decoupled Q0/QC Routing and Standardized Evaluation Harness
+
+Last, the routing gate splits the exit from the conflict handling with two separate cutoffs (τunans, τqc), as shown in Algorithm 2. Automatic regime synthesis (regimes.py), calculation (metrics.py) and cross-paper table export (export.py) keep the evaluation uniform across 4,375 queries.
+
+V. EXPERIMENTS AND RESULTS
+
+All experiments test frozen quantized models (4-bit NF4, 2.47–3.53 GB VRAM in Track A; 5.06 GB with Track B additions) across ConflictBank (n = 1,499), HotpotQA (n = 1,467) and NQ (n = 1,409), with matched cohorts at n = 434.
+
+A. Weight Norm Regularization and Bias Recovery
+
+As Table I shows, swapping the 2,560-D linear probe for PCA-32 plus bounded scaling and grouped Platt calibration cut ∥wp∥ by a factor of three, from 18.10 in Run 3 down to 6.04 (Run 4A) and 6.40 (Run 4B, bp = −0.4670). At the time, the harmful bias vector bc = [−0.976, −1.6656, +2.6416] that had been suppressing grounded answers swung back to priors [+0.8534, −0.1514, −0.7020] (T = 0.6224) in Run 4A and [+0.9053, +0.0295, −0.9348] (T = 0.7673) in Run 4B.
+
+B. Matched-Cohort Validation (Run 1 vs. Run 3 vs. Run 4A)
+
+Table II reports matched n = 434 results, holding the same query sample constant across Runs 1, 3 and 4A. The overfit-proof Track A calibration doubled Run 1s selective score (30.41% to 70.05%) and gained 20.97 percentage points over the unregularized Run 3 (49.08%). Importantly, Run 4A doubled Q100 exact match compared with the collapsed Run 3 (10.67% to 26.00% on n = 434; 12.60% to 25.53% at full n = 4,375). It pushed Q0 abstention to 98.67% ( 1.33% Q0 hallucination leakage, versus 91.33% in Run 1 and 56.67% in Run 3), cut QC echo from 51.49% to 35.07% and raised the SABER selective score from −38.94% (Run 1) and −21.20% (Run 3) to −1.84%, at 976.2 ms mean latency (426.6 ms on HotpotQA/Q0). Under GRAB-RAG NQ+HotpotQA alignment, Track A held Q0 leakage at 2.00% while keeping an 86.00% Q100 answer rate and cutting QC leakage to 50.10%.
+
+C. Per-Regime Track A Diagnostic and Paradox Exposure
+
+Looking at Run 4As nine-cell (Dataset × Regime) breakdown in Table III shows where the lightweight internal Track A probes work and where the Fluent Dissonance Paradox bites. Track A nearly solves Q0 on all three datasets (CB = 100.0%, HPQA = 100.0%, NQ = 96.0%). Does well on HotpotQA QC (84.10% selective score).. On ConflictBank/QC and NQ/QC, where the passages are polished single-fact edits with DE ≈ 0.35, pure hidden-state routing only reaches 36.0% and 25.0% selective score. That confirms, in terms, that synthetic fluency hides internal contradictions from prefill probes alone.
+
+VI.. Future WORK
+
+Two things we saw in the data shape the next round of work. First, Run 4A calibration shows that the lightweight latent Track A alone struggles on counterfactual lies (36.0% on ConflictBank/QC and 25.0% on NQ/QC). That is why an orthogonal textual entailment verifier (Track B NLI plus conformal DualBeliefMLPs) is structurally needed than redundant. Second, while PCA-32 plus Platt calibration lifted Q100 match from 12.60% to 25.53%–26.00%, pushing the calibration folds past 700 grouped records with higher-rank projections (PCA-64 or PCA-128) might keep sharper parametric separability without bringing back the ∥wp∥ = 18.1 collapse.
+
+VII. CONCLUSION
+
+Linear conflict probes in RAG systems do not fail just because the model is small. They fail from geometric and statistical problems: unnormalized attention hooks in GQA architectures, a 2,560-D weight blowup (∥wp∥ = 18.1), skewed class-prior intercepts, tangled Q0/QC cutoffs and the Fluent Dissonance Paradox where synthetic
+
+False answers look like text alignment (DE around 0.35). Our recipe to make the proof robust against overfitting combines GroupKFold deduplication orthogonal PCA-32 compression, variance floored standardization (σs ≥ 0.20), Platt temperature scaling,
+
+and decoupled τunans/τqc routing. It cuts probe norms to a third, doubles Q100 Exact Match, reaches 98.67% matched
+
+Q0 abstention and raises HwSA from 31.13% to 70.05%
+
+within 3.53 GB VRAM.
+
+REFERENCES
+
+[1] C. Burns, H. Ye, D. Klein and J. Steinhardt, "Discovering latent
+
+knowledge in language models without supervision," in Proc. ICLR,
+
+2023.
+
+[2] A. Azaria and T. Mitchell, "The state of an LLM knows when
+
+it’s lying," in Findings of EMNLP, 2023, pp. 967–976.
+
+[3] E. Setiawan, "GRAB-RAG: Groundedness and reliability bench marks under unanswerable retrieval," arXiv preprint
+
+arXiv:2608.22228v2, 2026.
+
+[4] H. Zhu et al., "SABER: abstention with dual knowledge rep resentations under RAG conflict," arXiv preprint arXiv:2605.18792v1,
+
+2026.
+
+[5] J. C. Platt, " outputs for support vector machines and
+
+comparisons to regularized likelihood methods," in Advances in Large
+
+Margin Classifiers, MIT Press, 1999, pp. 61–74.
+
+[6] C. Guo, G. Pleiss, Y. Sun and K. Q. Weinberger, "On calibration of
+
+neural networks," in Proc. ICML, 2017, pp. 1321–1330.
+
+[7] W. Shi et al., "Trusting your evidence: Hallucinate less with context decoding," in Proc. NAACL-HLT, 2024, pp. 783–791.
+
+[8] J. Xie et al., " chameleon or stubborn sloth: Revealing the
+
+behavior of large language models in knowledge conflicts," in Proc.
+
+ICLR, 2024.
+
+TABLE II
+
+MATCHED n = 434 ABLATION ACROSS LEGACY PROBES (RUNS 1, 3) AND OVERFIT-PROOF TRACK A (RUN 4A)
+
+Run (n = 434) HwSA Q100 EM Q100 Acc / Ans QC FRR QC Echo QC Leak Q0 Abst. SABER Score Risk RC
+
+Run 1 (Uncal. 3B) 30.41% 52.00% 68.00% / 90.67% 6.72% 51.49% 94.03% 8.67% −38.94% 71.18%
+
+Run 3 ( 2560-D 4B) 49.08% 10.67% 70.00% / 91.33% 5.22% 40.30% 73.13% 43.33% −21.20% 64.38%
+
+Run 4A (PCA-32 + Platt) 70.05% 26.00% 60.67% / 83.33% 4.48% 35.07% 55.97% 98.67% −1.84% 51.98%
+
+TABLE III
+
+RUN 4A PER-DATASET × REGIME HWSA (n = 434) EXPOSING THE
+
+FLUENT DISSONANCE PARADOX ON SYNTHETICALLY FLUENT QC
+
+Dataset Q0 (Q100 (Clean) QC (Conflict)
+
+ConflictBank 100.0% 72.0% 36.0%
+
+HotpotQA 100.0% 62.0% 84.1%
+
+Natural Questions 96.0% 48.0% 25.0%
